@@ -21,6 +21,7 @@ from unittest import mock
 import pandas as pd
 
 import refactor_loop as rl
+from lib import refactor_log
 from tests.support import (FIXTURES, JAR, FakeLLMServer, Reply, TempDirTestCase,
                            captured_output, commit_subjects, is_clean, known_bug, line_of,
                            requires_git, requires_java, rmtree)
@@ -398,13 +399,55 @@ class DecisionTests(SharedRunsTestCase):
                 accepted = [e for e in run.entries() if e.get("status") == ACCEPTED]
                 self.assertTrue(all(e["score"] > 0 for e in accepted))
 
-    @known_bug(16)
     def test_only_applied_candidates_are_flagged_as_kept(self):
         for mode, run in self.runs.items():
             with self.subTest(mode=mode):
                 flagged = {run.lines[e["start_line"]] for e in run.entries() if e.get("kept") is True}
                 applied = {name for name in MIXED_LABELS if run.status(name) == ACCEPTED}
                 self.assertEqual(flagged, applied)
+
+    def test_every_log_entry_says_what_it_is(self):
+        for mode, run in self.runs.items():
+            with self.subTest(mode=mode):
+                entries = run.entries()
+                self.assertTrue(all(e.get("event") in refactor_log.EVENTS for e in entries))
+                self.assertTrue(all(e.get("schema_version") == refactor_log.SCHEMA_VERSION
+                                    for e in entries))
+                header = entries[0]
+                self.assertEqual(header["event"], refactor_log.RUN_CONFIG)
+                self.assertEqual((header["cyclo_penalty"], header["mode"]), (1.0, mode))
+
+    def test_an_accepted_refactor_is_one_candidate_and_one_decision(self):
+        for mode, run in self.runs.items():
+            with self.subTest(mode=mode):
+                entries = run.method_entries("trimAll")
+                candidates = [e for e in entries if e["event"] == refactor_log.CANDIDATE]
+                decisions = [e for e in entries if e["event"] == refactor_log.DECISION]
+                self.assertEqual(len(candidates), 1)
+                self.assertEqual(len(decisions), 1)
+                self.assertNotIn("candidate_cc", decisions[0])
+                self.assertEqual(decisions[0]["chosen_cc"], candidates[0]["candidate_cc"])
+
+    def test_the_log_summary_counts_each_candidate_once(self):
+        for mode, run in self.runs.items():
+            with self.subTest(mode=mode):
+                summary = refactor_log.summarize(run.entries())
+                # trimAll y upperAll dan candidatos válidos; lowerAll no da código y
+                # stripAll cambia la firma.
+                self.assertEqual(summary["valid_candidate_rows"], 2)
+                self.assertEqual(summary["rows_with_candidate_cc"], 2)
+                # En batch, los que fallan se reintentan y cada intento deja su fila.
+                invalid = summary["invalid_candidate_rows"]
+                self.assertEqual(invalid, 2) if mode == "stream" else self.assertGreater(invalid, 2)
+                self.assertEqual(summary["status_kept"], 1)
+                self.assertEqual(summary["methods"], len(MIXED_LABELS))
+
+    def test_every_request_to_the_llm_is_logged(self):
+        for mode, run in self.runs.items():
+            with self.subTest(mode=mode):
+                calls = [e for e in run.entries() if e["event"] == refactor_log.LLM_CALL]
+                self.assertEqual(len(calls), len(run.server.requests))
+                self.assertTrue(all(e["ok"] for e in calls))
 
     def test_stream_and_batch_reach_the_same_result(self):
         stream, batch = self.runs["stream"], self.runs["batch"]
@@ -443,7 +486,7 @@ class ExtractMethodTests(SharedRunsTestCase):
         self.assertEqual(run.status("countNonEmpty"), ACCEPTED)
         self.assertIn("private int isNonEmpty(List<Integer> row)", run.work_text())
         kept = [e for e in run.method_entries("countNonEmpty") if e.get("status") == ACCEPTED]
-        self.assertEqual((kept[0]["base_cc"], kept[0]["candidate_cc"]), (6, 3))
+        self.assertEqual((kept[0]["base_cc"], kept[0]["chosen_cc"]), (6, 3))
 
     def test_the_cyclomatic_penalty_can_reject_a_refactor(self):
         self.assertEqual(self.strict.status("countNonEmpty"), "keep_original")
@@ -489,6 +532,24 @@ class RobustnessTests(HarnessMixin, TempDirTestCase):
         retries = [c for c in run.llm.calls if c.kind == "batch" and c.attempt > 0]
         self.assertTrue(retries)
         self.assertTrue(all(c.error for c in retries))
+
+    def test_methods_not_found_are_not_logged_as_valid(self):
+        for mode in ("stream", "batch"):
+            with self.subTest(mode=mode):
+                run = self.harness(lambda call: TRIM_WITH_STREAMS, {})
+                run.add_row(999, [MAP], "missing")
+                run.run(mode=mode)
+                missing = run.method_entries("missing")
+                self.assertEqual([e["status"] for e in missing], ["not_found"])
+                self.assertIsNot(missing[0].get("valid"), True)
+
+    def test_batch_retries_are_logged_as_llm_calls(self):
+        def rewrite(call):
+            return None if call.attempt == 0 else TRIM_WITH_STREAMS
+
+        run = self.harness(rewrite, {"trimAll": [MAP]}).run(mode="batch")
+        calls = [e for e in run.entries() if e["event"] == refactor_log.LLM_CALL]
+        self.assertEqual([e["retry"] for e in calls], [False, True])
 
     def test_unusable_batch_responses_fall_back_to_single_requests(self):
         run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]},
@@ -538,15 +599,6 @@ class KnownBugTests(HarnessMixin, TempDirTestCase):
         run = self.harness(rewrite, {"trimAll": [MAP, FILTER_MAP]}).run(mode="batch")
         valid = {e["technique"] for e in run.method_entries("trimAll") if e.get("valid") is True}
         self.assertEqual(valid, {MAP, FILTER_MAP})
-
-    @known_bug(15)
-    def test_methods_not_found_are_not_logged_as_valid(self):
-        run = self.harness(lambda call: TRIM_WITH_STREAMS, {})
-        run.add_row(999, [MAP], "missing")
-        run.run(mode="batch")
-        missing = run.method_entries("missing")
-        self.assertEqual([e["status"] for e in missing], ["not_found"])
-        self.assertIsNot(missing[0].get("valid"), True)
 
 
 class ScoringTests(unittest.TestCase):
