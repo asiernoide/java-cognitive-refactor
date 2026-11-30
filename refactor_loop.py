@@ -41,7 +41,7 @@ import pandas as pd
 from dotenv import load_dotenv
 
 from lib import ast_analyzer as ast
-from lib import llm_client, progress_monitor, refactor_log, workspace
+from lib import llm_client, progress_monitor, refactor_log, scoring, workspace
 from lib.refactor_log import CANDIDATE, DECISION, FILTER, LLM_CALL, RUN_CONFIG, TESTS
 
 load_dotenv()
@@ -487,20 +487,9 @@ def evaluate_candidate(work_path: Path, rel_file: str, base: dict, locate_sig: s
 def select_best(candidates: list[dict], base_cc: int, base_cyclo: int) -> tuple[dict | None, float]:
     """
     Mejor candidato por S = ΔCC − λ·max(0, ΔCyclo); solo se aplica si S > 0.
-    Empates: menor ciclomática, luego aleatorio (semilla fija).
+    Empates: menor ciclomática, luego aleatorio (semilla fija). Regla en lib/scoring.py.
     """
-    best = None
-    best_key = None
-    for c in candidates:
-        dcc = base_cc - c["cc"]
-        dcyclo = c["cyclo"] - base_cyclo
-        score = dcc - CYCLO_PENALTY * max(0, dcyclo)
-        c["score"] = round(score, 3)
-        key = (-score, c["cyclo"], RNG.random())
-        if best_key is None or key < best_key:
-            best_key = key
-            best = c
-    return best, (best or {}).get("score", 0.0)
+    return scoring.select_best(candidates, base_cc, base_cyclo, CYCLO_PENALTY, RNG)
 
 
 # ---------------------------------------------------------------------------
