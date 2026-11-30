@@ -11,6 +11,10 @@ REFACTOR_MODE=stream: una llamada por técnica; batch: varios métodos en UNA
 llamada con reintentos dirigidos de los fallidos (error exacto como feedback) y
 streaming con guardia de reloj.
 
+Log: una línea JSON por evento (run_config, llm_call, candidate, filter, decision,
+tests); el esquema está en docs/log-schema.md y `python -m lib.refactor_log LOG`
+resume un log sin contar dos veces los candidatos.
+
 Config (.env):
     WORK_DIR, CC_THRESHOLD, REFACTOR_CYCLO_PENALTY (λ),
     REFACTOR_MAX_CYCLO_DELTA_PCT, REFACTOR_SEED, REFACTOR_MAX_TOKENS,
@@ -37,7 +41,8 @@ import pandas as pd
 from dotenv import load_dotenv
 
 from lib import ast_analyzer as ast
-from lib import llm_client, progress_monitor, workspace
+from lib import llm_client, progress_monitor, refactor_log, workspace
+from lib.refactor_log import CANDIDATE, DECISION, FILTER, LLM_CALL, RUN_CONFIG, TESTS
 
 load_dotenv()
 
@@ -397,39 +402,44 @@ def request_refactor(client, technique: str, signature: str, source: str):
     return clean_code(content), [], usage
 
 
-def try_technique(client, project: str, work_path: Path, rel_file: str, base: dict,
-                  technique: str, locate_sig: str) -> dict | None:
+def try_technique(client, project: str, work_path: Path, rel_file: str, start_line: int,
+                  base: dict, technique: str, locate_sig: str) -> dict | None:
     """Aplica una técnica (LLM → aplicar → medir → deshacer) y devuelve el candidato."""
     source = extract_source(work_path / rel_file, base)
     signature = base["method_signature"]
+    where = dict(project=project, file=rel_file, start_line=start_line,
+                 signature=signature, technique=technique)
 
     try:
         main_code, new_methods, usage = request_refactor(client, technique, signature, source)
     except llm_client.LLMError as e:
-        log_entry(project=project, file=rel_file, signature=signature,
-                  technique=technique, reason=f"LLM error: {e}", valid=False)
+        log_entry(LLM_CALL, **where, mode="stream", ok=False, reason=f"LLM error: {e}")
         return None
+    tokens = (usage or {}).get("total_tokens", 0)
+    log_entry(LLM_CALL, **where, mode="stream", ok=True, tokens=tokens)
 
     if not looks_like_java_method(main_code):
-        log_entry(project=project, file=rel_file, signature=signature,
-                  technique=technique, reason="salida del LLM vacía o demasiado corta",
-                  valid=False)
+        log_rejected_candidate(**where, reason="salida del LLM vacía o demasiado corta")
         return None
 
-    tokens = (usage or {}).get("total_tokens", 0)
     return evaluate_candidate(work_path, rel_file, base, locate_sig, technique,
-                              main_code, new_methods, project, tokens=tokens)
+                              main_code, new_methods, project, tokens=tokens,
+                              start_line=start_line)
 
 
 def evaluate_candidate(work_path: Path, rel_file: str, base: dict, locate_sig: str,
                        technique: str, main_code: str, new_methods: list,
-                       project: str, tokens: int = 0) -> dict | None:
+                       project: str, tokens: int = 0,
+                       start_line: int | None = None) -> dict | None:
     """Aplica → mide → revierte. En Extract la CC/Ciclomática del candidato es el
     TOTAL (principal + extraídos), para no reducir la CC artificialmente."""
     full_path = work_path / rel_file
     signature = base["method_signature"]
+    where = dict(project=project, file=rel_file, start_line=start_line,
+                 signature=signature, technique=technique)
 
     if not apply_candidate(full_path, base, main_code, new_methods):
+        log_rejected_candidate(**where, reason="no se pudo insertar el candidato en el fichero")
         return None
 
     # validar parseo y firma (re-localiza por firma cualificada, estable ante cambios)
@@ -437,13 +447,10 @@ def evaluate_candidate(work_path: Path, rel_file: str, base: dict, locate_sig: s
     workspace.git_restore(work_path, rel_file)  # deshacer el cambio
 
     if measured is None:
-        log_entry(project=project, file=rel_file, signature=signature,
-                  technique=technique, reason="no parsea o no se encuentra el método",
-                  valid=False)
+        log_rejected_candidate(**where, reason="no parsea o no se encuentra el método")
         return None
     if measured.get("method_signature") != signature:
-        log_entry(project=project, file=rel_file, signature=signature,
-                  technique=technique, reason="la firma cambió", valid=False)
+        log_rejected_candidate(**where, reason="la firma cambió")
         return None
 
     main_cc = int(measured["cognitive_complexity"])
@@ -500,10 +507,57 @@ def select_best(candidates: list[dict], base_cc: int, base_cyclo: int) -> tuple[
 # Log
 # ---------------------------------------------------------------------------
 
-def log_entry(**fields):
-    fields.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%S"))
+def log_entry(event: str, **fields):
+    """Añade una entrada al log con su tipo de evento y la versión del esquema."""
+    entry = {"event": event, "schema_version": refactor_log.SCHEMA_VERSION, **fields}
+    entry.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%S"))
     with open(LOG_PATH, "a", encoding="utf-8") as f:
-        f.write(json.dumps(fields, ensure_ascii=False) + "\n")
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def log_rejected_candidate(project: str, file: str, start_line: int | None, signature: str,
+                           technique: str, reason: str) -> None:
+    """Candidato generado por el LLM que no llega a medirse (no válido)."""
+    log_entry(CANDIDATE, project=project, file=file, start_line=start_line,
+              signature=signature, technique=technique, valid=False, reason=reason)
+
+
+def log_decision(project: str, file: str, start_line: int, status: str, **fields) -> None:
+    """Resultado final de un método en este pase (`status` decide la reanudación)."""
+    log_entry(DECISION, project=project, file=file, start_line=start_line,
+              status=status, **fields)
+
+
+def _repo_commit() -> dict:
+    """Commit del código del bucle y si tiene cambios sin commitear (reproducibilidad)."""
+    repo = str(Path(__file__).resolve().parent)
+    unknown = {"git_commit": None, "git_dirty": None}
+    try:
+        head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
+                              capture_output=True, text=True, timeout=30)
+        dirty = subprocess.run(["git", "-C", repo, "status", "--porcelain",
+                                "--untracked-files=no"],
+                               capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return unknown
+    if head.returncode != 0:
+        return unknown
+    return {"git_commit": head.stdout.strip(), "git_dirty": bool(dirty.stdout.strip())}
+
+
+def log_run_config(client, args) -> None:
+    """Cabecera de la ejecución: lo necesario para saber cómo se generó el log."""
+    batch = REFACTOR_MODE == "batch"
+    log_entry(RUN_CONFIG,
+              cyclo_penalty=CYCLO_PENALTY, max_cyclo_delta_pct=MAX_CYCLO_DELTA_PCT,
+              cc_threshold=CC_THRESHOLD, seed=SEED, mode=REFACTOR_MODE,
+              model=client.model, temperature=client.temperature,
+              reasoning_effort=client.reasoning_effort, max_tokens=REFACTOR_MAX_TOKENS,
+              batch_max_methods=REFACTOR_BATCH_MAX_METHODS if batch else None,
+              batch_retries=REFACTOR_BATCH_RETRIES if batch else None,
+              stream_fallback=REFACTOR_STREAM_FALLBACK,
+              projects=sorted(args.project.split(",")) if args.project else None,
+              limit=args.limit, dry_run=args.dry_run, **_repo_commit())
 
 
 # ---------------------------------------------------------------------------
@@ -564,12 +618,13 @@ def locate_original(project: str, rel_file: str, start_line: int):
 
 
 def generate_stream_candidates(client, project: str, work_path: Path, rel_file: str,
-                               base: dict, techniques: list[str], locate_sig: str,
-                               stats: dict) -> list[dict]:
+                               start_line: int, base: dict, techniques: list[str],
+                               locate_sig: str, stats: dict) -> list[dict]:
     """Genera candidatos en modo stream (una llamada LLM por técnica)."""
     candidates = []
     for t in techniques:
-        cand = try_technique(client, project, work_path, rel_file, base, t, locate_sig)
+        cand = try_technique(client, project, work_path, rel_file, start_line, base, t,
+                             locate_sig)
         if cand is not None:
             candidates.append(cand)
         stats["candidates"] += 1
@@ -583,24 +638,22 @@ def process_method(project: str, work_path: Path, row, client, dry_run: bool, st
     full_path = work_path / rel_file
     if not full_path.is_file():
         stats["skipped_no_file"] += 1
-        log_entry(project=project, file=rel_file, start_line=start_line,
-                  status="no_file", reason="archivo no existe en la copia")
+        log_decision(project, rel_file, start_line, "no_file",
+                     reason="archivo no existe en la copia")
         return "no_file"
 
     techniques = techniques_for(row)
     if not techniques:
         stats["skipped_no_technique"] += 1
-        log_entry(project=project, file=rel_file, start_line=start_line,
-                  status="no_technique")
+        log_decision(project, rel_file, start_line, "no_technique")
         return "no_technique"
 
     # Identidad estable desde el ORIGINAL: firma cualificada (única y estable ante refactors)
     located = locate_original(project, rel_file, start_line)
     if located is None:
         stats["skipped_not_found"] += 1
-        log_entry(project=project, file=rel_file, start_line=start_line,
-                  technique="any", reason="método no localizado en el proyecto original",
-                  status="not_found", valid=False)
+        log_decision(project, rel_file, start_line, "not_found",
+                     reason="método no localizado en el proyecto original")
         return "not_found"
     _orig_path, locate_sig, orig_meta = located
 
@@ -608,13 +661,12 @@ def process_method(project: str, work_path: Path, row, client, dry_run: bool, st
     base = ast.analyze_method_by_signature(str(full_path), locate_sig)
     if base is None:
         stats["skipped_not_found"] += 1
-        log_entry(project=project, file=rel_file, start_line=start_line,
-                  signature=orig_meta["method_signature"],
-                  reason="método no localizado en la copia (firma cualificada)",
-                  status="not_found", valid=False)
+        log_decision(project, rel_file, start_line, "not_found",
+                     signature=orig_meta["method_signature"],
+                     reason="método no localizado en la copia (firma cualificada)")
         return "not_found"
 
-    candidates = generate_stream_candidates(client, project, work_path, rel_file,
+    candidates = generate_stream_candidates(client, project, work_path, rel_file, start_line,
                                             base, techniques, locate_sig, stats)
     return finalize_method(project, work_path, rel_file, start_line,
                            base["method_signature"], locate_sig,
@@ -637,25 +689,29 @@ def _apply_cyclo_cap(project: str, rel_file: str, start_line: int, signature: st
     allowed = [c for c in candidates
                if (c["cyclo"] - ref_cyclo) / ref_cyclo * 100 <= MAX_CYCLO_DELTA_PCT]
     if allowed:
-        log_entry(project=project, file=rel_file, start_line=start_line,
-                  signature=signature, base_cc=base_cc, base_cyclo=base_cyclo,
-                  reason=f"descartados candidatos con Δciclomática > {MAX_CYCLO_DELTA_PCT}%")
+        if len(allowed) < len(candidates):
+            log_entry(FILTER, project=project, file=rel_file, start_line=start_line,
+                      signature=signature, base_cc=base_cc, base_cyclo=base_cyclo,
+                      discarded=[c["technique"] for c in candidates
+                                 if not any(c is a for a in allowed)],
+                      reason=f"descartados candidatos con Δciclomática > {MAX_CYCLO_DELTA_PCT}%")
         return allowed
 
     stats["kept_original"] += 1
-    log_entry(project=project, file=rel_file, start_line=start_line,
-              signature=signature, base_cc=base_cc, base_cyclo=base_cyclo,
-              status="keep_original", decision="keep_original",
-              reason="todos los candidatos superan el límite de ciclomática (safety)")
+    log_decision(project, rel_file, start_line, "keep_original",
+                 signature=signature, base_cc=base_cc, base_cyclo=base_cyclo,
+                 decision="keep_original",
+                 reason="todos los candidatos superan el límite de ciclomática (safety)")
     return None
 
 
 def log_candidates(project: str, rel_file: str, start_line: int, signature: str,
                    base_cc: int, base_cyclo: int, candidates: list[dict],
-                   best: dict | None) -> None:
-    """Registra el score de cada candidato válido (solo el mejor queda kept=True)."""
+                   applied: dict | None) -> None:
+    """Registra cada candidato válido con su score; `kept` solo es True en el que se
+    aplica al método (en ninguno si el método se queda como estaba)."""
     for c in candidates:
-        log_entry(project=project, file=rel_file, start_line=start_line,
+        log_entry(CANDIDATE, project=project, file=rel_file, start_line=start_line,
                   signature=signature, technique=c["technique"],
                   base_cc=base_cc, base_cyclo=base_cyclo,
                   candidate_cc=c["cc"], candidate_cyclo=c["cyclo"],
@@ -663,21 +719,20 @@ def log_candidates(project: str, rel_file: str, start_line: int, signature: str,
                   main_cc=c.get("main_cc"), extracted_cc=c.get("extracted_cc"),
                   main_cyclo=c.get("main_cyclo"), extracted_cyclo=c.get("extracted_cyclo"),
                   score=c.get("score"), tokens=c["tokens"],
-                  valid=True, kept=(c is best))
+                  valid=True, kept=(c is applied))
 
 
-def apply_best_candidate(project: str, work_path: Path, rel_file: str, start_line: int,
-                         signature: str, locate_sig: str, base_cc: int, base_cyclo: int,
-                         best: dict, dry_run: bool, stats: dict) -> str:
-    """Aplica el mejor candidato (re-localizando por firma) y lo deja o lo deshace."""
+def apply_best_candidate(work_path: Path, rel_file: str, signature: str, locate_sig: str,
+                         base_cc: int, best: dict, dry_run: bool, stats: dict) -> str | None:
+    """Aplica el mejor candidato (re-localizando por firma) y lo deja o lo deshace.
+
+    Devuelve cómo quedó (`kept+commit` o `kept(dry-run)`), o None si no se pudo aplicar.
+    """
     full_path = work_path / rel_file
     current = ast.analyze_method_by_signature(str(full_path), locate_sig)
     if current is None or not apply_candidate(full_path, current, best["code"], best["new_methods"]):
         stats["apply_failed"] += 1
-        log_entry(project=project, file=rel_file, start_line=start_line,
-                  signature=signature, status="apply_failed",
-                  reason="no se pudo aplicar el cambio")
-        return "apply_failed"
+        return None
 
     if dry_run:
         workspace.git_restore(work_path, rel_file)
@@ -691,16 +746,7 @@ def apply_best_candidate(project: str, work_path: Path, rel_file: str, start_lin
         )
         decision = "kept+commit"
         stats["kept_committed"] += 1
-
-    log_entry(project=project, file=rel_file, start_line=start_line,
-              signature=signature, base_cc=base_cc, base_cyclo=base_cyclo,
-              status="kept", decision=decision,
-              technique=best["technique"], candidate_cc=best["cc"],
-              candidate_cyclo=best["cyclo"], candidate_loc=best["loc"],
-              candidate_invocations=best["invocations"],
-              score=best.get("score"))
-    stats["methods_refactored"] += 1
-    return "kept"
+    return decision
 
 
 def finalize_method(project: str, work_path: Path, rel_file: str, start_line: int,
@@ -709,10 +755,9 @@ def finalize_method(project: str, work_path: Path, rel_file: str, start_line: in
     """Elige por score, aplica de forma permanente, commitea y loguea."""
     if not candidates:
         stats["no_valid_candidate"] += 1
-        log_entry(project=project, file=rel_file, start_line=start_line,
-                  signature=signature, base_cc=base_cc,
-                  reason="ninguna técnica generó un candidato válido",
-                  status="no_valid_candidate")
+        log_decision(project, rel_file, start_line, "no_valid_candidate",
+                     signature=signature, base_cc=base_cc, base_cyclo=base_cyclo,
+                     reason="ninguna técnica generó un candidato válido")
         return "no_valid_candidate"
 
     # cap opcional de ciclomática (0 = sin límite)
@@ -723,19 +768,35 @@ def finalize_method(project: str, work_path: Path, rel_file: str, start_line: in
 
     # Selección por score penalizado: S = ΔCC − λ·max(0, ΔCyclo)
     best, score = select_best(candidates, base_cc, base_cyclo)
-    log_candidates(project, rel_file, start_line, signature, base_cc, base_cyclo,
-                   candidates, best)
+    where = dict(signature=signature, base_cc=base_cc, base_cyclo=base_cyclo)
 
     if score <= 0:
+        log_candidates(project, rel_file, start_line, signature, base_cc, base_cyclo,
+                       candidates, applied=None)
         stats["kept_original"] += 1
-        log_entry(project=project, file=rel_file, start_line=start_line,
-                  signature=signature, base_cc=base_cc, base_cyclo=base_cyclo,
-                  status="keep_original", decision="keep_original",
-                  reason=f"ninguna versión merece la pena (mejor score {score:.2f} <= 0)")
+        log_decision(project, rel_file, start_line, "keep_original", **where,
+                     decision="keep_original", best_technique=best["technique"], score=score,
+                     reason=f"ninguna versión merece la pena (mejor score {score:.2f} <= 0)")
         return "keep_original"
 
-    return apply_best_candidate(project, work_path, rel_file, start_line, signature,
-                                locate_sig, base_cc, base_cyclo, best, dry_run, stats)
+    decision = apply_best_candidate(work_path, rel_file, signature, locate_sig, base_cc,
+                                    best, dry_run, stats)
+    log_candidates(project, rel_file, start_line, signature, base_cc, base_cyclo,
+                   candidates, applied=best if decision else None)
+    if decision is None:
+        log_decision(project, rel_file, start_line, "apply_failed", **where,
+                     best_technique=best["technique"], score=score,
+                     reason="no se pudo aplicar el cambio")
+        return "apply_failed"
+
+    # La decisión no repite los campos candidate_* del candidato aplicado (es el de
+    # kept=true); solo los resume como chosen_* (ver docs/log-schema.md).
+    log_decision(project, rel_file, start_line, "kept", **where, decision=decision,
+                 technique=best["technique"], chosen_cc=best["cc"],
+                 chosen_cyclo=best["cyclo"], chosen_loc=best["loc"],
+                 chosen_invocations=best["invocations"], score=score)
+    stats["methods_refactored"] += 1
+    return "kept"
 
 
 def batch_entry(project: str, work_path: Path, row) -> tuple[dict | None, str | None]:
@@ -798,17 +859,20 @@ def _batch_call(client, entries: list[dict], stats: dict,
     # ~90k tokens en un método grande). El corte por stream silencioso lo hace
     # LLM_STALL_TIMEOUT en el cliente, así que aquí podemos permitir mucho tiempo.
     guard = min(2400, max(REFACTOR_BATCH_TIMEOUT, int(est / 30) * 3 + 300))
+    where = dict(project=project, mode="batch", retry=bool(errors), methods=len(entries),
+                 start_lines=[e["start_line"] for e in entries])
     for attempt in range(3):
         try:
             data, usage = client.chat_json([
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ], max_tokens=REFACTOR_BATCH_MAX_TOKENS, timeout=guard, stream=True)
+            log_entry(LLM_CALL, **where, ok=True,
+                      tokens=(usage or {}).get("total_tokens", 0))
             return data, usage
         except llm_client.LLMError as e:
             stats["llm_errors"] += 1
-            log_entry(event="batch", project=project, methods=len(entries),
-                      reason=f"LLM error: {e}")
+            log_entry(LLM_CALL, **where, ok=False, reason=f"LLM error: {e}")
             time.sleep(3 ** attempt)
     return None, None
 
@@ -826,19 +890,26 @@ def _evaluate_batch_method(work_path: Path, entry: dict, refactors: list[dict],
     """Evalúa los refactors de un método; devuelve (candidatos, error_concatenado)."""
     candidates = []
     errors = []
+    where = dict(project=entry["project"], file=entry["rel_file"],
+                 start_line=entry["start_line"], signature=entry["signature"])
     for r in refactors:
         technique = r.get("technique")
         main_code = r.get("main_method") or ""
         new_methods = r.get("new_methods") or []
         if technique not in entry["techniques"]:
             errors.append(f"técnica '{technique}' no permitida")
+            log_rejected_candidate(**where, technique=str(technique),
+                                   reason=f"técnica '{technique}' no permitida")
             continue
         if not looks_like_java_method(main_code):
             errors.append("salida vacía o demasiado corta")
+            log_rejected_candidate(**where, technique=technique,
+                                   reason="salida del LLM vacía o demasiado corta")
             continue
         cand = evaluate_candidate(work_path, entry["rel_file"], entry["base"],
                                   entry["locate_sig"], technique, main_code,
-                                  new_methods, entry["project"], tokens=batch_tokens)
+                                  new_methods, entry["project"], tokens=batch_tokens,
+                                  start_line=entry["start_line"])
         if cand is not None:
             candidates.append(cand)
         else:
@@ -891,7 +962,8 @@ def _stream_fallback(client, work_path: Path, entry: dict, dry_run: bool, stats:
     individual (modo stream), una llamada por técnica. Devuelve el estado final
     (vía finalize_method) o None si no generó ningún candidato válido."""
     candidates = generate_stream_candidates(client, entry["project"], work_path,
-                                            entry["rel_file"], entry["base"],
+                                            entry["rel_file"], entry["start_line"],
+                                            entry["base"],
                                             entry["techniques"], entry["locate_sig"], stats)
     if not candidates:
         return None
@@ -909,9 +981,9 @@ def _fallback_or_error(client, work_path: Path, entry: dict, dry_run: bool,
         if status is not None:
             return status
     stats["llm_errors"] += 1
-    log_entry(project=entry["project"], file=entry["rel_file"], start_line=entry["start_line"],
-              signature=entry["signature"], base_cc=entry["base_cc"],
-              reason=f"{reason} (batch+stream)", status="llm_error", valid=False)
+    log_decision(entry["project"], entry["rel_file"], entry["start_line"], "llm_error",
+                 signature=entry["signature"], base_cc=entry["base_cc"],
+                 base_cyclo=entry["base_cyclo"], reason=f"{reason} (batch+stream)")
     return "llm_error"
 
 
@@ -932,10 +1004,9 @@ def process_batch(client, work_path: Path, entries: list[dict], dry_run: bool,
                                    "el batch no respondió JSON válido (incl. en solitario)")
                 for e in entries]
 
-    project = entries[0]["project"]
+    # Tokens de la llamada inicial del lote: cada candidato del lote los repite, así
+    # que el total real de tokens se suma desde los eventos llm_call.
     batch_tokens = (usage or {}).get("total_tokens", 0)
-    log_entry(event="llm_batch", project=project, methods=len(entries),
-              tokens=batch_tokens)
 
     # Evaluación inicial: separar métodos OK de fallidos (con su error)
     results = []    # (índice en entries, entry, candidates)
@@ -1057,12 +1128,10 @@ def _process_pending_batch(project: str, work_path: Path, pending: list, client,
                 stats["skipped_no_file"] += 1
             else:
                 stats["skipped_not_found"] += 1
-            fields = dict(project=project, file=str(row["file"]),
-                          start_line=int(row["method_start_line"]),
-                          status=err, valid=err != "no_technique")
-            if err == "not_found":
-                fields["reason"] = "método no localizado en el proyecto original"
-            log_entry(**fields)
+            reasons = {"not_found": "método no localizado en el proyecto original o en la copia",
+                       "no_file": "archivo no existe en la copia"}
+            extra = {"reason": reasons[err]} if err in reasons else {}
+            log_decision(project, str(row["file"]), int(row["method_start_line"]), err, **extra)
             done_keys.add(key)
             progress.update(err, labeled=err not in ("no_file", "no_technique", "not_found"))
             continue
@@ -1107,7 +1176,7 @@ def _run_after_tests(project: str, work_path: Path, baseline: dict | None) -> No
     if baseline is None:
         return
     after = run_tests_timed(work_path)
-    log_entry(event="tests", project=project,
+    log_entry(TESTS, project=project,
               baseline_seconds=baseline.get("wall_seconds"),
               baseline_success=baseline.get("success"),
               after_seconds=after.get("wall_seconds") if after else None,
@@ -1160,6 +1229,8 @@ def main():
     dataset = load_classified_dataset(args)
     if dataset is None:
         return
+
+    log_run_config(client, args)
 
     done_keys = set() if args.fresh else load_done_keys(resume_path)
     if done_keys:

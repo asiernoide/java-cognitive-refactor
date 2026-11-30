@@ -100,7 +100,7 @@ Aplica las reglas sobre las métricas del agregado y guarda `analysis/output/agg
 python refactor_loop.py [--project <proyecto>] [--limit N] [--dry-run]
 ```
 
-Lee el dataset clasificado (`analysis/output/aggregated_method_data_metrics_labels.csv`), crea (o reutiliza) las copias de trabajo en `WORK_DIR` y procesa cada método con `refactor_*` = 1. Los métodos se localizan por **signatura** (`nombre + tipos de parámetros`, única dentro de una clase) porque tras editar un archivo las líneas cambian. Cada intento (válido o no) se registra en `data/refactor_log.jsonl`. `--dry-run` no deja cambios ni commits.
+Lee el dataset clasificado (`analysis/output/aggregated_method_data_metrics_labels.csv`), crea (o reutiliza) las copias de trabajo en `WORK_DIR` y procesa cada método con `refactor_*` = 1. Los métodos se localizan por **signatura** (`nombre + tipos de parámetros`, única dentro de una clase) porque tras editar un archivo las líneas cambian. Cada ejecución, llamada al LLM, candidato (válido o no) y decisión se registra en `data/refactor_log.jsonl` como un evento con su tipo (esquema en [docs/log-schema.md](docs/log-schema.md)). `--dry-run` no deja cambios ni commits.
 
 - **Modo batch:** `REFACTOR_MODE=batch` agrupa varios métodos en una sola llamada LLM (JSON); el lote se trocea por `REFACTOR_BATCH_MAX_METHODS` y `REFACTOR_BATCH_OUTPUT_BUDGET` para no truncar la respuesta. Los que fallan (no parsean, JSON inválido, ausentes) se reintentan en rondas dirigidas (`REFACTOR_BATCH_RETRIES`) reenviando el error exacto al modelo. Si aun así fallan, se reintentan individualmente en modo stream (`REFACTOR_STREAM_FALLBACK`); los que sigan fallando se registran como `llm_error` y **se reintentan al reanudar** (junto con `not_found`, `no_valid_candidate` y `apply_failed`).
 - **Ejecución paralela:** `run_parallel.py` reparte los proyectos entre N workers (un proyecto lo procesa un solo worker, cada uno con su workspace y su log) y fusiona después los logs parciales:
@@ -120,7 +120,16 @@ python data/build_refactor_dataset.py --log data/refactor_log_lambda_05.jsonl \
 
 Combina el dataset original de métodos (con sus métricas) y el log del bucle: cada método conserva sus métricas y marca con **un único `1`** la técnica que el bucle aplicó de verdad (refactor con estado `kept` del log); el resto a 0 y los no refactorizados quedan con todo a 0.
 
-### 6. Uso directo del analizador AST
+### 6. Resumen de los logs
+
+```bash
+python -m lib.refactor_log data/refactor_log_lambda_0.jsonl data/refactor_log_lambda_1.jsonl \
+    --labels "λ=0" "λ=1" [--cc-threshold 15] [--format text|csv|latex] [--out F]
+```
+
+Una columna por log con los recuentos sin ambigüedad: candidatos válidos (filas y únicos por método–técnica), no válidos, llamadas y tokens del LLM, estado final de cada método, aceptados con CC ≤ umbral y Σ ΔCC / Σ ΔCyclo de los aceptados. Lee también los logs anteriores al esquema v2; las reglas de recuento están en [docs/log-schema.md](docs/log-schema.md#cómo-contar).
+
+### 7. Uso directo del analizador AST
 
 ```bash
 # Escaneo de un proyecto: métodos con cognitive_complexity > umbral (15 por defecto)
@@ -158,6 +167,7 @@ Los tests comprueban **comportamiento observable**, no la implementación, para 
 |---|---|
 | `test_analyzer.py` | El CLI del analizador: Cognitive Complexity según la especificación de SonarSource, ciclomática, métricas de `docs/ast-metrics.md`, búsqueda por línea/firma y modo `scan` |
 | `test_refactor_loop.py` | El bucle de principio a fin con un LLM simulado por HTTP, el JAR real y git: qué se aplica, qué se descarta, qué queda en el log, reanudación y modos stream/batch |
+| `test_refactor_log.py` | Lectura de logs v1 y v2 y el resumen `python -m lib.refactor_log` (cada candidato se cuenta una vez) |
 | `test_llm_client.py` | El protocolo con un endpoint compatible con OpenAI (servidor local): SSE, reintentos, errores y JSON |
 | `test_data_pipeline.py` | `main.py` → agregado → dataset clasificado, y el dataset de entrenamiento |
 | `test_classifier.py` | Las reglas de `docs/labeler-script.md` e invariantes (máximo dos técnicas, determinismo) |
@@ -190,12 +200,12 @@ java-cognitive-refactor/
 ├── metrics_classifier.py    # Clasificador determinista (reglas sobre métricas)
 ├── refactor_loop.py         # Bucle de refactorización con LLM
 ├── run_parallel.py          # Lanzador paralelo del bucle (N workers)
-├── lib/                     # ast_analyzer.py · llm_client.py · workspace.py · progress_monitor.py
+├── lib/                     # ast_analyzer.py · llm_client.py · workspace.py · progress_monitor.py · refactor_log.py
 ├── ast-analyzer/            # Analizador Java (Maven + JavaParser) → .jar
 ├── data/                    # Scripts de agregación/dataset y salidas (CSV, logs)
 ├── analysis/                # Comparativa ML y gráficas de resultados
 ├── tests/                   # Tests (unittest) + fixtures Java; CI en .github/workflows/
-├── docs/                    # ast-metrics.md · labeler-script.md · images/
+├── docs/                    # ast-metrics.md · labeler-script.md · log-schema.md · images/
 ├── projects/                # (no versionado) proyectos Java a analizar
 ├── out/                     # (no versionado) copias de trabajo del refactor
 ├── requirements.txt
@@ -207,3 +217,4 @@ java-cognitive-refactor/
 
 - [docs/ast-metrics.md](docs/ast-metrics.md) — métricas estructurales que extrae el analizador por método.
 - [docs/labeler-script.md](docs/labeler-script.md) — reglas de activación y priorización del clasificador.
+- [docs/log-schema.md](docs/log-schema.md) — eventos del log del bucle, cómo contarlos y diferencias con los logs v1.
