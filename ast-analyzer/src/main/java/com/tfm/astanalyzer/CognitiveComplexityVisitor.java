@@ -53,7 +53,7 @@ import java.util.Set;
  * IDENTIDAD (IdentityHashMap), no estructural: solo queremos marcar los nodos
  * concretos ya aplanados de una cadena lógica.
  *
- * Comportamiento replicado (detalle, ver nota Semana 8):
+ * Comportamiento replicado:
  *   - if / else if / else   → if y else-if: +nesting; else plano: +1 y anida su cuerpo
  *   - ternario              → +nesting, anida las 3 ramas
  *   - for / foreach / while / do → +nesting, anida el cuerpo
