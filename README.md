@@ -1,5 +1,10 @@
 # java-cognitive-refactor
 
+> [!IMPORTANT]
+> **No se aceptan pull requests.** Este repositorio es el código de un Trabajo Fin de Máster y su autor debe desarrollarlo por su cuenta, así que no se revisará ni se integrará ninguna contribución externa. Los pull requests están restringidos al autor. Las issues están abiertas para consultar el estado del trabajo.
+>
+> **Pull requests are not accepted.** This repository is a Master's thesis project that its author must complete on their own, so external contributions will not be reviewed or merged.
+
 Sistema que detecta métodos Java con **complejidad cognitiva (CC)** excesiva y aplica sobre ellos técnicas de refactorización de forma automática para reducirla. El flujo completo funciona en dos fases:
 
 1. **Detección y clasificación.** Un analizador AST local (JavaParser) escanea los proyectos de `projects/`, detecta los métodos con `cognitive_complexity > CC_THRESHOLD` y extrae sus métricas estructurales. Sobre esas métricas, un clasificador determinista (`metrics_classifier.py`) asigna a cada método hasta **dos técnicas de refactorización candidatas** (sin leer el código fuente).
