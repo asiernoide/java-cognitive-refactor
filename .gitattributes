@@ -1,0 +1,2 @@
+# Los fixtures de los tests deben tener los mismos bytes en cualquier sistema operativo.
+tests/fixtures/** text eol=lf
