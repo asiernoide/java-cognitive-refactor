@@ -1,0 +1,581 @@
+"""Comportamiento del bucle de refactorización de principio a fin.
+
+Cada escenario ejecuta refactor_loop.main() sobre un proyecto de ejemplo con el
+analizador Java real, git real y un LLM simulado por HTTP. Solo se comprueba lo que se
+observa desde fuera: el código de la copia de trabajo, sus commits, el proyecto original,
+las peticiones que recibe el LLM y el log. Ningún test depende de funciones internas.
+"""
+
+import contextlib
+import json
+import random
+import re
+import shutil
+import sys
+import tempfile
+import unittest
+from dataclasses import dataclass
+from pathlib import Path
+from unittest import mock
+
+import pandas as pd
+
+import refactor_loop as rl
+from tests.support import (FIXTURES, JAR, FakeLLMServer, Reply, TempDirTestCase,
+                           captured_output, commit_subjects, is_clean, known_bug, line_of,
+                           requires_git, requires_java, rmtree)
+
+REL_FILE = "src/main/java/com/example/Catalog.java"
+PROJECT = "proj"
+MAP = "refactor_lambda_map"
+FILTER_MAP = "refactor_lambda_filter_map"
+EXTRACT = "refactor_extract_method"
+ACCEPTED = "kept"
+
+# ---------------------------------------------------------------------------
+# Respuestas del LLM simulado
+# ---------------------------------------------------------------------------
+
+
+def stream_version(name, op):
+    """Versión con streams de los métodos `xxxAll` del fixture (CC 1 -> 0)."""
+    return (f"public List<String> {name}(List<String> input) {{\n"
+            f"    return input.stream().map(String::{op})\n"
+            f"            .collect(java.util.stream.Collectors.toList());\n"
+            f"}}")
+
+
+TRIM_WITH_STREAMS = stream_version("trimAll", "trim")
+
+UPPER_MORE_COMPLEX = """public List<String> upperAll(List<String> input) {
+    List<String> result = new ArrayList<>();
+    for (String value : input) {
+        if (value != null) {
+            if (!value.isEmpty()) {
+                result.add(value.toUpperCase());
+            } else {
+                result.add(value);
+            }
+        }
+    }
+    return result;
+}"""
+
+STRIP_WITH_OTHER_SIGNATURE = """public List<String> stripAll(List<String> input, boolean deep) {
+    return input.stream().map(String::strip).collect(java.util.stream.Collectors.toList());
+}"""
+
+# Extract Method que reduce la complejidad total: 6 -> 1 (principal) + 2 (extraído).
+REAL_EXTRACT = ("""public int countNonEmpty(List<List<Integer>> rows) {
+    int count = 0;
+    for (List<Integer> row : rows) {
+        count += isNonEmpty(row);
+    }
+    return count;
+}""", ["""private int isNonEmpty(List<Integer> row) {
+    if (row != null && !row.isEmpty()) {
+        return 1;
+    }
+    return 0;
+}"""])
+
+# Extract Method que solo cambia la complejidad de sitio: 6 -> 0 + 6.
+FAKE_EXTRACT = ("""public int countPositive(List<List<Integer>> rows) {
+    return countPositiveRows(rows);
+}""", ["""private int countPositiveRows(List<List<Integer>> rows) {
+    int count = 0;
+    for (List<Integer> row : rows) {
+        if (row != null) {
+            if (row.size() > 0) {
+                count++;
+            }
+        }
+    }
+    return count;
+}"""])
+
+HTTP_500 = object()  # marca: el LLM responde con un error de servidor
+
+
+@dataclass
+class Call:
+    kind: str                 # "batch" (lote JSON) o "single" (un método)
+    method: str
+    technique: str | None     # None en las peticiones de texto (la técnica no viaja aparte)
+    error: str | None         # error del intento anterior que el bucle reenvía al LLM
+    attempt: int              # intentos previos para este método y técnica
+
+
+class FakeRefactorLLM:
+    """Responder del servidor falso que actúa como un LLM refactorizador.
+
+    `rewrite(call)` devuelve el método nuevo (str), una tupla (método, [extraídos]),
+    None (respuesta inútil) o HTTP_500. Solo se apoya en lo que cualquier versión del
+    bucle tiene que enviar: el código del método o, en lotes, un JSON con `methods`.
+    """
+
+    def __init__(self, rewrite, unusable_batches=False):
+        self.rewrite = rewrite
+        self.unusable_batches = unusable_batches
+        self.calls: list[Call] = []
+
+    def __call__(self, request):
+        user = request["messages"][-1]["content"]
+        batch = batch_payload(user)
+        if batch is not None:
+            return self._batch(batch)
+        technique = EXTRACT if "response_format" in request else None
+        out = self.rewrite(self._record("single", method_name(java_source(user)), technique, None))
+        if out is HTTP_500:
+            return Reply(status=500)
+        if out is None:
+            return "Lo siento, no puedo ayudarte con este método."
+        main, new = out if isinstance(out, tuple) else (out, [])
+        if technique:
+            return json.dumps({"main_method": main, "new_methods": new})
+        return main
+
+    def _batch(self, batch):
+        if self.unusable_batches:
+            return "Perdona, hoy no puedo responder en JSON."
+        refactors = []
+        for m in batch["methods"]:
+            for technique in m["techniques"]:
+                call = self._record("batch", method_name(m["signature"]), technique,
+                                    m.get("error") or None)
+                out = self.rewrite(call)
+                if out is HTTP_500:
+                    return Reply(status=500)
+                if out is None:
+                    continue
+                main, new = out if isinstance(out, tuple) else (out, [])
+                refactors.append({"id": m["id"], "technique": technique,
+                                  "main_method": main, "new_methods": new})
+        return json.dumps({"refactors": refactors})
+
+    def _record(self, kind, method, technique, error):
+        attempt = sum(1 for c in self.calls if (c.method, c.technique) == (method, technique))
+        self.calls.append(Call(kind, method, technique, error, attempt))
+        return self.calls[-1]
+
+    def methods_requested(self):
+        return {c.method for c in self.calls}
+
+
+def batch_payload(text):
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("methods"), list) else None
+
+
+def java_source(text):
+    match = re.search(r"```java\s*\n(.*?)```", text, re.S)
+    return match.group(1) if match else text
+
+
+def method_name(code):
+    for line in code.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("@", "//", "/*", "*")):
+            continue
+        match = re.search(r"(\w+)\s*\(", stripped)
+        if match:
+            return match.group(1)
+    raise AssertionError(f"no se reconoce ningún método en:\n{code}")
+
+
+def fenced(code):
+    return f"```java\n{code}\n```"
+
+
+# ---------------------------------------------------------------------------
+# Arnés
+# ---------------------------------------------------------------------------
+
+
+def method_block(text, name):
+    """Texto completo de un método del fixture (de la firma a su llave de cierre)."""
+    lines = text.splitlines(keepends=True)
+    start = next(i for i, line in enumerate(lines) if re.search(rf"\b{name}\s*\(", line)
+                 and "public" in line)
+    depth = 0
+    for end in range(start, len(lines)):
+        depth += lines[end].count("{") - lines[end].count("}")
+        if depth == 0 and "{" in "".join(lines[start:end + 1]):
+            return "".join(lines[start:end + 1])
+    raise AssertionError(f"método {name} sin cerrar")
+
+
+class LoopHarness:
+    """Proyecto de ejemplo, copia de trabajo y LLM simulado para ejecutar el bucle.
+
+    Es el único punto de la suite que conoce los nombres de configuración de
+    refactor_loop: si el bucle se reorganiza, solo hay que actualizar run().
+    """
+
+    def __init__(self, root: Path, add_cleanup, rewrite, labels, unusable_batches=False):
+        self.root = root
+        self.projects = root / "projects"
+        self.project_file = self.projects / PROJECT / REL_FILE
+        shutil.copytree(FIXTURES / "refactor_project", self.projects / PROJECT)
+        self.original = self.project_file.read_text(encoding="utf-8")
+        self.work = root / "work"
+        self.log = root / "refactor_log.jsonl"
+        self.dataset = root / "classified.csv"
+        self.rows = []
+        self.lines = {}
+        for name, techniques in labels.items():
+            self.add_row(line_of(self.project_file, f" {name}("), techniques, name)
+        self.llm = FakeRefactorLLM(rewrite, unusable_batches)
+        self.server = FakeLLMServer(self.llm).start()
+        add_cleanup(self.server.stop)
+
+    def add_row(self, line, techniques, name=None):
+        self.lines[line] = name or f"line{line}"
+        self.rows.append({"project": PROJECT, "file": REL_FILE, "method_start_line": line,
+                          **{t: int(t in techniques) for t in rl.TARGETS}})
+
+    def run(self, *cli_args, mode="stream", cyclo_penalty=1.0):
+        pd.DataFrame(self.rows).to_csv(self.dataset, index=False)
+        config = {
+            "PROJECTS_DIR": str(self.projects), "WORK_DIR": str(self.work),
+            "CLASSIFIED_DATASET": self.dataset, "LOG_PATH": self.log,
+            "REFACTOR_MODE": mode, "CYCLO_PENALTY": float(cyclo_penalty),
+            "MAX_CYCLO_DELTA_PCT": 0.0, "RUN_TESTS": "never", "RNG": random.Random(42),
+            "REFACTOR_BATCH_RETRIES": 2, "REFACTOR_STREAM_FALLBACK": True,
+            "REFACTOR_BATCH_MAX_METHODS": 3, "REFACTOR_BATCH_OUTPUT_BUDGET": 10 ** 6,
+        }
+        argv = ["refactor_loop.py", "--log", str(self.log), "--quiet", *cli_args]
+        with contextlib.ExitStack() as stack:
+            for name, value in config.items():
+                stack.enter_context(mock.patch.object(rl, name, value))
+            stack.enter_context(mock.patch.object(rl.ast, "JAVA_ANALYZER_JAR", str(JAR)))
+            stack.enter_context(mock.patch.dict("os.environ", {"LLM_BASE_URL": self.server.base_url}))
+            stack.enter_context(mock.patch("time.sleep"))  # esperas entre reintentos
+            stack.enter_context(mock.patch.object(sys, "argv", argv))
+            self.output = stack.enter_context(captured_output())
+            self.llm.calls.clear()
+            rl.main()
+        return self
+
+    # --- Observaciones -------------------------------------------------------
+
+    @property
+    def work_repo(self) -> Path:
+        return self.work / PROJECT
+
+    def work_text(self) -> str:
+        return (self.work_repo / REL_FILE).read_text(encoding="utf-8")
+
+    def entries(self) -> list[dict]:
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+
+    def method_entries(self, name) -> list[dict]:
+        return [e for e in self.entries() if self.lines.get(e.get("start_line")) == name]
+
+    def status(self, name) -> str | None:
+        statuses = [e["status"] for e in self.method_entries(name) if "status" in e]
+        return statuses[-1] if statuses else None
+
+    def refactor_commits(self) -> list[str]:
+        return [s for s in commit_subjects(self.work_repo) if s.startswith("refactor")]
+
+
+class HarnessMixin:
+    """Un arnés nuevo por test (para escenarios con varias ejecuciones encadenadas)."""
+
+    def harness(self, rewrite, labels, **kwargs) -> LoopHarness:
+        root = self.tmp / f"run{len(list(self.tmp.iterdir()))}"
+        root.mkdir()
+        return LoopHarness(root, self.addCleanup, rewrite, labels, **kwargs)
+
+
+class SharedRunsTestCase(unittest.TestCase):
+    """Ejecuciones hechas una sola vez por clase y compartidas por sus tests (cada
+    ejecución arranca varias JVM, así que repetirlas por test haría la suite lenta)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.tmp = Path(tempfile.mkdtemp(prefix="tfm_loop_"))
+        cls.addClassCleanup(rmtree, cls.tmp)
+
+    @classmethod
+    def shared_run(cls, name, rewrite, labels, **run_options) -> LoopHarness:
+        root = cls.tmp / name
+        root.mkdir()
+        return LoopHarness(root, cls.addClassCleanup, rewrite, labels).run(**run_options)
+
+
+def score(entry, penalty):
+    """Puntuación documentada: S = ΔCC − λ·max(0, ΔCyclo)."""
+    d_cc = entry["base_cc"] - entry["candidate_cc"]
+    d_cyclo = entry["candidate_cyclo"] - entry["base_cyclo"]
+    return d_cc - penalty * max(0, d_cyclo)
+
+
+# ---------------------------------------------------------------------------
+# Escenarios
+# ---------------------------------------------------------------------------
+
+MIXED_LABELS = {"trimAll": [MAP], "upperAll": [MAP], "lowerAll": [MAP], "stripAll": [MAP],
+                "untouched": []}
+REJECTED = ("upperAll", "lowerAll", "stripAll")
+
+
+def mixed_rewrite(call):
+    return {
+        # en modo texto llega con fences de Markdown, como hacen muchos modelos
+        "trimAll": fenced(TRIM_WITH_STREAMS) if call.kind == "single" else TRIM_WITH_STREAMS,
+        "upperAll": UPPER_MORE_COMPLEX,
+        "lowerAll": None,
+        "stripAll": STRIP_WITH_OTHER_SIGNATURE,
+    }.get(call.method)
+
+
+@requires_java
+@requires_git
+class DecisionTests(SharedRunsTestCase):
+    """Un mismo proyecto con un candidato bueno, uno peor, uno inútil y uno que cambia la
+    firma, ejecutado en modo stream y en modo batch."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.runs = {mode: cls.shared_run(mode, mixed_rewrite, MIXED_LABELS, mode=mode)
+                    for mode in ("stream", "batch")}
+
+    def test_a_better_candidate_is_applied_and_committed(self):
+        for mode, run in self.runs.items():
+            with self.subTest(mode=mode):
+                self.assertEqual(run.status("trimAll"), ACCEPTED)
+                self.assertEqual(method_block(run.work_text(), "trimAll").strip(),
+                                 TRIM_WITH_STREAMS.replace("\n", "\n    ").strip())
+                self.assertNotIn("```", run.work_text())
+                commits = run.refactor_commits()
+                self.assertEqual(len(commits), 1)
+                self.assertIn("lambda_map", commits[0])
+                self.assertIn("trimAll", commits[0])
+                self.assertTrue(is_clean(run.work_repo))
+
+    def test_rejected_candidates_leave_no_trace(self):
+        for mode, run in self.runs.items():
+            with self.subTest(mode=mode):
+                self.assertEqual(run.status("upperAll"), "keep_original")
+                for name in REJECTED:
+                    self.assertNotEqual(run.status(name), ACCEPTED, name)
+                    self.assertIn(method_block(run.original, name), run.work_text(), name)
+
+    def test_the_original_project_is_never_modified(self):
+        for mode, run in self.runs.items():
+            with self.subTest(mode=mode):
+                self.assertEqual(run.project_file.read_text(encoding="utf-8"), run.original)
+
+    def test_methods_without_technique_never_reach_the_llm(self):
+        for mode, run in self.runs.items():
+            with self.subTest(mode=mode):
+                self.assertNotIn("untouched", run.llm.methods_requested())
+                self.assertEqual(run.status("untouched"), "no_technique")
+
+    def test_every_labelled_method_gets_a_final_status(self):
+        for mode, run in self.runs.items():
+            with self.subTest(mode=mode):
+                for name in MIXED_LABELS:
+                    self.assertIsNotNone(run.status(name), name)
+
+    def test_logged_scores_follow_the_documented_formula(self):
+        for mode, run in self.runs.items():
+            with self.subTest(mode=mode):
+                candidates = [e for e in run.entries() if e.get("valid") is True and "score" in e]
+                self.assertTrue(candidates)
+                for entry in candidates:
+                    self.assertAlmostEqual(entry["score"], score(entry, 1.0), places=3)
+                accepted = [e for e in run.entries() if e.get("status") == ACCEPTED]
+                self.assertTrue(all(e["score"] > 0 for e in accepted))
+
+    @known_bug(16)
+    def test_only_applied_candidates_are_flagged_as_kept(self):
+        for mode, run in self.runs.items():
+            with self.subTest(mode=mode):
+                flagged = {run.lines[e["start_line"]] for e in run.entries() if e.get("kept") is True}
+                applied = {name for name in MIXED_LABELS if run.status(name) == ACCEPTED}
+                self.assertEqual(flagged, applied)
+
+    def test_stream_and_batch_reach_the_same_result(self):
+        stream, batch = self.runs["stream"], self.runs["batch"]
+        self.assertEqual(stream.work_text(), batch.work_text())
+        for name in MIXED_LABELS:
+            self.assertEqual(stream.status(name) == ACCEPTED, batch.status(name) == ACCEPTED, name)
+
+
+@requires_java
+@requires_git
+class ExtractMethodTests(SharedRunsTestCase):
+    """En Extract Method la complejidad de los métodos extraídos cuenta en el total."""
+
+    @staticmethod
+    def rewrite(call):
+        return {"countNonEmpty": REAL_EXTRACT, "countPositive": FAKE_EXTRACT}.get(call.method)
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # countNonEmpty: ΔCC = 3 y ΔCyclo = +1 -> S = 2 con λ = 1 y S = −2 con λ = 5.
+        cls.lenient = cls.shared_run("lenient", cls.rewrite,
+                                     {"countNonEmpty": [EXTRACT], "countPositive": [EXTRACT]},
+                                     cyclo_penalty=1)
+        cls.strict = cls.shared_run("strict", cls.rewrite, {"countNonEmpty": [EXTRACT]},
+                                    cyclo_penalty=5)
+
+    def test_complexity_moved_to_a_helper_is_not_a_reduction(self):
+        run = self.lenient
+        self.assertEqual(run.status("countPositive"), "keep_original")
+        self.assertIn(method_block(run.original, "countPositive"), run.work_text())
+        self.assertNotIn("countPositiveRows", run.work_text())
+
+    def test_a_real_extraction_is_applied_with_its_helpers(self):
+        run = self.lenient
+        self.assertEqual(run.status("countNonEmpty"), ACCEPTED)
+        self.assertIn("private int isNonEmpty(List<Integer> row)", run.work_text())
+        kept = [e for e in run.method_entries("countNonEmpty") if e.get("status") == ACCEPTED]
+        self.assertEqual((kept[0]["base_cc"], kept[0]["candidate_cc"]), (6, 3))
+
+    def test_the_cyclomatic_penalty_can_reject_a_refactor(self):
+        self.assertEqual(self.strict.status("countNonEmpty"), "keep_original")
+        self.assertIn(method_block(self.strict.original, "countNonEmpty"), self.strict.work_text())
+
+
+@requires_java
+@requires_git
+class RobustnessTests(HarnessMixin, TempDirTestCase):
+    """Reanudación, dry-run y recuperación ante respuestas defectuosas del LLM."""
+
+    def test_dry_run_leaves_no_trace(self):
+        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]}).run("--dry-run")
+        self.assertEqual(run.work_text(), run.original)
+        self.assertEqual(run.refactor_commits(), [])
+        self.assertTrue(is_clean(run.work_repo))
+
+    def test_resume_skips_settled_methods_and_retries_failed_ones(self):
+        llm_down = {"value": True}
+
+        def rewrite(call):
+            if call.method == "countNonEmpty":
+                return HTTP_500 if llm_down["value"] else REAL_EXTRACT
+            return TRIM_WITH_STREAMS
+
+        run = self.harness(rewrite, {"trimAll": [MAP], "countNonEmpty": [EXTRACT]}).run()
+        self.assertEqual(run.status("trimAll"), ACCEPTED)
+        self.assertNotEqual(run.status("countNonEmpty"), ACCEPTED)
+        self.assertIn(method_block(run.original, "countNonEmpty"), run.work_text())
+
+        llm_down["value"] = False
+        run.run()
+        self.assertEqual(run.llm.methods_requested(), {"countNonEmpty"})
+        self.assertEqual(run.status("countNonEmpty"), ACCEPTED)
+        self.assertEqual(len(run.refactor_commits()), 2)
+
+    def test_batch_retries_send_the_error_back_to_the_llm(self):
+        def rewrite(call):
+            return None if call.attempt == 0 else TRIM_WITH_STREAMS
+
+        run = self.harness(rewrite, {"trimAll": [MAP]}).run(mode="batch")
+        self.assertEqual(run.status("trimAll"), ACCEPTED)
+        retries = [c for c in run.llm.calls if c.kind == "batch" and c.attempt > 0]
+        self.assertTrue(retries)
+        self.assertTrue(all(c.error for c in retries))
+
+    def test_unusable_batch_responses_fall_back_to_single_requests(self):
+        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]},
+                           unusable_batches=True).run(mode="batch")
+        self.assertEqual(run.status("trimAll"), ACCEPTED)
+        self.assertIn("single", {c.kind for c in run.llm.calls})
+
+
+@requires_java
+@requires_git
+class KnownBugTests(HarnessMixin, TempDirTestCase):
+    """Comportamiento esperado que hoy falla; cada test enlaza su issue."""
+
+    @known_bug(1)
+    def test_helpers_count_for_every_technique(self):
+        main, helpers = FAKE_EXTRACT
+        run = self.harness(lambda call: main + "\n\n" + helpers[0],
+                           {"countPositive": [MAP]}).run()
+        self.assertEqual(run.status("countPositive"), "keep_original")
+
+    @known_bug(3)
+    def test_a_fresh_run_starts_from_the_original_code(self):
+        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]}).run()
+        run.run("--fresh")
+        bases = [e["base_cc"] for e in run.method_entries("trimAll") if "base_cc" in e]
+        self.assertEqual(bases[-1], 1)
+
+    @known_bug(4)
+    def test_a_dry_run_does_not_block_a_later_real_run(self):
+        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]}).run("--dry-run")
+        run.run()
+        self.assertEqual(len(run.refactor_commits()), 1)
+
+    @known_bug(12)
+    def test_truncated_output_is_not_repaired(self):
+        truncated = TRIM_WITH_STREAMS[:TRIM_WITH_STREAMS.rindex("}")]
+        run = self.harness(lambda call: truncated, {"trimAll": [MAP]}).run()
+        self.assertNotEqual(run.status("trimAll"), ACCEPTED)
+
+    @known_bug(13)
+    def test_each_recommended_technique_is_retried(self):
+        def rewrite(call):
+            if call.technique == FILTER_MAP and call.attempt == 0:
+                return None
+            return TRIM_WITH_STREAMS
+
+        run = self.harness(rewrite, {"trimAll": [MAP, FILTER_MAP]}).run(mode="batch")
+        valid = {e["technique"] for e in run.method_entries("trimAll") if e.get("valid") is True}
+        self.assertEqual(valid, {MAP, FILTER_MAP})
+
+    @known_bug(15)
+    def test_methods_not_found_are_not_logged_as_valid(self):
+        run = self.harness(lambda call: TRIM_WITH_STREAMS, {})
+        run.add_row(999, [MAP], "missing")
+        run.run(mode="batch")
+        missing = run.method_entries("missing")
+        self.assertEqual([e["status"] for e in missing], ["not_found"])
+        self.assertIsNot(missing[0].get("valid"), True)
+
+
+class ScoringTests(unittest.TestCase):
+    """La regla de selección documentada, sin LLM ni Java."""
+
+    def setUp(self):
+        for name, value in {"CYCLO_PENALTY": 1.0, "RNG": random.Random(42)}.items():
+            patcher = mock.patch.object(rl, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def candidate(name, cc, cyclo):
+        return {"technique": name, "cc": cc, "cyclo": cyclo}
+
+    def test_highest_penalised_score_wins(self):
+        best, value = rl.select_best([self.candidate("a", 2, 9), self.candidate("b", 4, 3)],
+                                     base_cc=10, base_cyclo=3)
+        self.assertEqual((best["technique"], value), ("b", 6))
+
+    def test_ties_prefer_the_lower_cyclomatic_complexity(self):
+        best, _ = rl.select_best([self.candidate("a", 5, 4), self.candidate("b", 5, 2)],
+                                 base_cc=10, base_cyclo=5)
+        self.assertEqual(best["technique"], "b")
+
+    def test_cyclomatic_decreases_are_not_rewarded(self):
+        _, value = rl.select_best([self.candidate("a", 8, 1)], base_cc=10, base_cyclo=5)
+        self.assertEqual(value, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

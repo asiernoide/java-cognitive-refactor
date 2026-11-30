@@ -1,0 +1,16 @@
+[run]
+branch = True
+source = .
+omit =
+    tests/*
+    .venv/*
+    projects/*
+    out/*
+    analysis/*
+    notebooks/*
+
+[report]
+show_missing = True
+skip_empty = True
+# Cobertura actual ~74 %; el margen absorbe las ramas que solo se ejecutan en un sistema operativo.
+fail_under = 70

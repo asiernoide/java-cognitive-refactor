@@ -140,13 +140,33 @@ Las raíces de fuentes se autodetectan por módulo: cada directorio con `pom.xml
 
 ## Tests
 
-Suite de regresión con `unittest` (sin dependencias extra), ejecutable desde la raíz del repositorio:
+Suite con `unittest`, ejecutable desde la raíz del repositorio (con el JAR compilado):
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-Cubre las utilidades del bucle (parseo/indentación del código del LLM, score y desempates, reanudación), las decisiones (selección, cap de ciclomática, lotes y reintentos), el analizador AST (contrato CLI y métricas sobre fixtures Java), el cliente LLM (sin red), el workspace git y los scripts de datos. Los tests que necesitan `java` y `ast-analyzer.jar` se omiten automáticamente si no están disponibles.
+Con cobertura (`pip install -r requirements-dev.txt`):
+
+```bash
+python -m coverage run -m unittest discover -s tests && python -m coverage report
+```
+
+Los tests comprueban **comportamiento observable**, no la implementación, para poder reorganizar el código sin reescribirlos:
+
+| Fichero | Qué fija |
+|---|---|
+| `test_analyzer.py` | El CLI del analizador: Cognitive Complexity según la especificación de SonarSource, ciclomática, métricas de `docs/ast-metrics.md`, búsqueda por línea/firma y modo `scan` |
+| `test_refactor_loop.py` | El bucle de principio a fin con un LLM simulado por HTTP, el JAR real y git: qué se aplica, qué se descarta, qué queda en el log, reanudación y modos stream/batch |
+| `test_llm_client.py` | El protocolo con un endpoint compatible con OpenAI (servidor local): SSE, reintentos, errores y JSON |
+| `test_data_pipeline.py` | `main.py` → agregado → dataset clasificado, y el dataset de entrenamiento |
+| `test_classifier.py` | Las reglas de `docs/labeler-script.md` e invariantes (máximo dos técnicas, determinismo) |
+| `test_workspace.py`, `test_tooling.py` | Copias de trabajo, reparto en paralelo, fusión de logs y panel de progreso |
+
+- **Aislamiento:** `tests/__init__.py` fija la configuración y apunta el LLM a un puerto cerrado; la suite no lee el `.env`, no hace llamadas reales y no escribe en `data/`, `projects/` ni `out/`.
+- **Fallos conocidos:** los tests marcados con `@known_bug(N)` describen el comportamiento esperado que hoy falla por la issue #N, y cuentan como *expected failure*. Cuando se arregla el fallo, la suite falla con *unexpected success*: quita el decorador para que el test quede como protección.
+- **Requisitos:** sin `java`, el JAR o `git`, los tests que los necesitan se omiten; con `TFM_STRICT_TESTS=1` (así se ejecuta en CI) la suite falla en su lugar.
+- **CI:** `.github/workflows/tests.yml` compila el analizador y ejecuta la suite en Ubuntu (Python 3.10) y Windows (Python 3.12), con un mínimo de cobertura del 70 % (`.coveragerc`).
 
 ## Técnicas de refactorización
 
@@ -174,7 +194,7 @@ java-cognitive-refactor/
 ├── ast-analyzer/            # Analizador Java (Maven + JavaParser) → .jar
 ├── data/                    # Scripts de agregación/dataset y salidas (CSV, logs)
 ├── analysis/                # Comparativa ML y gráficas de resultados
-├── tests/                   # Suite de regresión (unittest) + fixtures Java
+├── tests/                   # Tests (unittest) + fixtures Java; CI en .github/workflows/
 ├── docs/                    # ast-metrics.md · labeler-script.md · images/
 ├── projects/                # (no versionado) proyectos Java a analizar
 ├── out/                     # (no versionado) copias de trabajo del refactor

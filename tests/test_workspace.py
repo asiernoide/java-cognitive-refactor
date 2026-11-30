@@ -1,105 +1,85 @@
-"""Tests del workspace git (copias de trabajo en out/)."""
+"""Copias de trabajo (out/): el refactor se hace sobre una copia con git y el proyecto
+original no se toca nunca."""
 
-import subprocess
 import unittest
 
-import lib.workspace as ws
-from tests.support import TempDirTestCase, requires_git
+from lib import workspace
+from tests.support import (TempDirTestCase, captured_output, commit_subjects, git, init_repo,
+                           is_clean, known_bug, requires_git)
 
-
-def git(repo, *args):
-    return subprocess.run(["git", "-C", str(repo), *args],
-                          capture_output=True, text=True, check=True).stdout.strip()
-
-
-@requires_git
-class EnsureWorkspaceTests(TempDirTestCase):
-    def _make_project(self, name="proj", with_git=False):
-        projects = self.tmp / "projects"
-        project = projects / name
-        (project / "src").mkdir(parents=True)
-        (project / "src" / "A.java").write_text("class A {}\n", encoding="utf-8")
-        if with_git:
-            subprocess.run(["git", "init"], cwd=project, check=True, capture_output=True)
-            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
-                            "add", "-A"], cwd=project, check=True)
-            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
-                            "commit", "-m", "init"], cwd=project, check=True,
-                           capture_output=True)
-        return projects, project
-
-    def test_copies_project_without_git_history(self):
-        projects, project = self._make_project()
-        work = self.tmp / "out"
-        pairs = ws.ensure_workspace(str(projects), str(work))
-        self.assertEqual([p[0] for p in pairs], ["proj"])
-        work_project = work / "proj"
-        self.assertTrue((work_project / ".git").exists())
-        self.assertTrue((work_project / "src" / "A.java").exists())
-        self.assertTrue(git(work_project, "log", "-1", "--pretty=%s"))
-
-    def test_clones_project_with_git_history(self):
-        projects, project = self._make_project(with_git=True)
-        work = self.tmp / "out"
-        pairs = ws.ensure_workspace(str(projects), str(work))
-        self.assertTrue((pairs[0][1] / ".git").exists())
-
-    def test_reuses_existing_workspace(self):
-        projects, _ = self._make_project()
-        work = self.tmp / "out"
-        ws.ensure_workspace(str(projects), str(work))
-        pairs = ws.ensure_workspace(str(projects), str(work))
-        self.assertEqual(len(pairs), 1)
-
-    def test_only_filter(self):
-        self._make_project("a")
-        self._make_project("b")
-        projects = self.tmp / "projects"
-        pairs = ws.ensure_workspace(str(projects), str(self.tmp / "out"), only={"b"})
-        self.assertEqual([p[0] for p in pairs], ["b"])
-
-    def test_missing_projects_dir_raises(self):
-        with self.assertRaises(FileNotFoundError):
-            ws.ensure_workspace(str(self.tmp / "nope"), str(self.tmp / "out"))
+SOURCE = "src/A.java"
 
 
 @requires_git
-class GitOpsTests(TempDirTestCase):
+class WorkspaceTests(TempDirTestCase):
     def setUp(self):
         super().setUp()
-        self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        (self.repo / "A.java").write_text("original\n", encoding="utf-8")
-        subprocess.run(["git", "init"], cwd=self.repo, check=True, capture_output=True)
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
-                        "add", "-A"], cwd=self.repo, check=True)
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
-                        "commit", "-m", "init"], cwd=self.repo, check=True,
-                       capture_output=True)
+        self.projects = self.tmp / "projects"
+        self.work = self.tmp / "work"
+        for name in ("alpha", "beta"):
+            source = self.projects / name / SOURCE
+            source.parent.mkdir(parents=True)
+            source.write_text(f"class A {{ /* {name} */ }}\n", encoding="utf-8")
 
-    def test_git_restore(self):
-        (self.repo / "A.java").write_text("modificado\n", encoding="utf-8")
-        ws.git_restore(self.repo, "A.java")
-        self.assertEqual((self.repo / "A.java").read_text(encoding="utf-8"),
-                         "original\n")
+    def ensure(self, only=None):
+        with captured_output():
+            return dict(workspace.ensure_workspace(str(self.projects), str(self.work), only=only))
 
-    def test_git_restore_accepts_windows_separator(self):
-        nested = self.repo / "src"
-        nested.mkdir()
-        (nested / "B.java").write_text("b\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True)
-        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t",
-                        "-c", "user.email=t@t", "commit", "-m", "b"], check=True,
-                       capture_output=True)
-        (nested / "B.java").write_text("cambiado\n", encoding="utf-8")
-        ws.git_restore(self.repo, "src\\B.java")
-        self.assertEqual((nested / "B.java").read_text(encoding="utf-8"), "b\n")
+    def test_creates_a_clean_git_copy_of_each_project(self):
+        copies = self.ensure()
+        self.assertEqual(set(copies), {"alpha", "beta"})
+        for name, path in copies.items():
+            with self.subTest(project=name):
+                self.assertEqual((path / SOURCE).read_text(encoding="utf-8"),
+                                 (self.projects / name / SOURCE).read_text(encoding="utf-8"))
+                self.assertTrue(is_clean(path))
+                self.assertEqual(len(commit_subjects(path)), 1)
+                self.assertFalse((self.projects / name / ".git").exists())
 
-    def test_git_commit(self):
-        (self.repo / "A.java").write_text("nuevo\n", encoding="utf-8")
-        ws.git_commit(self.repo, "refactor de prueba")
-        self.assertEqual(git(self.repo, "log", "-1", "--pretty=%s"), "refactor de prueba")
-        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+    def test_keeps_the_history_of_projects_under_git(self):
+        init_repo(self.projects / "alpha")
+        copy = self.ensure(only=["alpha"])["alpha"]
+        self.assertEqual(git(copy, "rev-parse", "HEAD"), git(self.projects / "alpha", "rev-parse", "HEAD"))
+
+    def test_existing_copies_are_reused_with_their_commits(self):
+        copy = self.ensure()["alpha"]
+        (copy / SOURCE).write_text("class A { int refactored; }\n", encoding="utf-8")
+        with captured_output():
+            workspace.git_commit(copy, "refactor: prueba")
+        self.assertEqual(self.ensure()["alpha"], copy)
+        self.assertEqual(commit_subjects(copy)[0], "refactor: prueba")
+
+    def test_only_selected_projects(self):
+        self.assertEqual(set(self.ensure(only=["beta"])), {"beta"})
+        self.assertFalse((self.work / "alpha").exists())
+
+    def test_missing_projects_directory_is_an_error(self):
+        with self.assertRaises(FileNotFoundError), captured_output():
+            workspace.ensure_workspace(str(self.tmp / "nope"), str(self.work))
+
+    def test_restore_discards_uncommitted_changes(self):
+        copy = self.ensure()["alpha"]
+        original = (copy / SOURCE).read_text(encoding="utf-8")
+        for path in (SOURCE, SOURCE.replace("/", "\\")):
+            with self.subTest(path=path):
+                (copy / SOURCE).write_text("roto", encoding="utf-8")
+                workspace.git_restore(copy, path)
+                self.assertEqual((copy / SOURCE).read_text(encoding="utf-8"), original)
+
+    def test_commit_does_not_depend_on_the_global_git_identity(self):
+        copy = self.ensure()["alpha"]
+        (copy / SOURCE).write_text("class A { int x; }\n", encoding="utf-8")
+        with captured_output():
+            workspace.git_commit(copy, "refactor: identidad")
+        self.assertTrue(is_clean(copy))
+        self.assertEqual(git(copy, "log", "-1", "--pretty=%an").strip(), "tfm-refactor")
+
+    @known_bug(2)
+    def test_the_copy_reflects_uncommitted_changes_of_the_project(self):
+        init_repo(self.projects / "alpha")
+        (self.projects / "alpha" / SOURCE).write_text("class A { int local; }\n", encoding="utf-8")
+        copy = self.ensure(only=["alpha"])["alpha"]
+        self.assertEqual((copy / SOURCE).read_text(encoding="utf-8"), "class A { int local; }\n")
 
 
 if __name__ == "__main__":
