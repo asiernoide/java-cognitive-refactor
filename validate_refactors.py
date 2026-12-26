@@ -309,8 +309,14 @@ class Validator:
         find_culprits(self.sandbox, compiled, check, on_result)
 
 
-def split_command(command: str) -> list[str]:
-    return shlex.split(command, posix=os.name != "nt")
+def split_command(command: str, windows: bool = os.name == "nt") -> list[str]:
+    """Separa un comando en argumentos y quita las comillas. En Windows la barra invertida
+    forma parte de las rutas."""
+    lexer = shlex.shlex(command, posix=True)
+    lexer.whitespace_split, lexer.commenters = True, ""
+    if windows:
+        lexer.escape = ""
+    return list(lexer)
 
 
 def build_error(message: str, output: str) -> SystemExit:
