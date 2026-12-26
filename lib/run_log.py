@@ -6,6 +6,7 @@ El esquema está en docs/log-schema.md; la lectura y los recuentos, en lib/refac
 
 import json
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -24,6 +25,7 @@ class RunLog:
     def __init__(self, path: Path, dry_run: bool = False):
         self.path = path
         self.dry_run = dry_run
+        self._lock = threading.Lock()
 
     def write(self, event: str, **fields) -> None:
         """Añade una entrada con su tipo de evento y la versión del esquema."""
@@ -31,7 +33,7 @@ class RunLog:
         if self.dry_run:
             entry["dry_run"] = True
         entry["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        with open(self.path, "a", encoding="utf-8") as f:
+        with self._lock, open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     def rejected(self, **fields) -> None:
@@ -79,7 +81,7 @@ def run_config(cfg: config.Config, client, run_id: str | None, projects: set[str
         reasoning_effort=client.reasoning_effort, max_tokens=cfg.max_tokens,
         batch_max_tokens=cfg.batch_max_tokens if batch else None,
         batch_max_methods=cfg.batch_max_methods if batch else None,
-        retries=cfg.retries, stream_fallback=cfg.stream_fallback if batch else None,
+        llm_concurrency=cfg.llm_concurrency, retries=cfg.retries, stream_fallback=cfg.stream_fallback if batch else None,
         projects=sorted(projects) if projects else None,
         limit=limit, dry_run=dry_run, **_repo_commit())
 

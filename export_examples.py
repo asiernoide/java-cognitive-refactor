@@ -26,7 +26,7 @@ from pathlib import Path
 
 from lib import ast_analyzer as ast
 from lib import candidates, config, refactor_log
-from lib.java_source import extract_source
+from lib.java_source import JavaFile
 from lib.techniques import NAMES, TARGETS
 from validate_refactors import Refactor, read_refactors
 
@@ -151,8 +151,9 @@ def read_code(example: Example) -> bool:
             return False
         helpers = sorted((m for m in new if candidates.method_id(m) not in known),
                          key=lambda m: m["method_start_line"])
-        example.before = textwrap.dedent(extract_source(old_path, own[0])).rstrip()
-        example.after = "\n\n".join(textwrap.dedent(extract_source(new_path, m)).rstrip()
+        example.before = textwrap.dedent(JavaFile.read(old_path).source_of(own[0])).rstrip()
+        after = JavaFile.read(new_path)
+        example.after = "\n\n".join(textwrap.dedent(after.source_of(m)).rstrip()
                                     for m in [main, *helpers])
     return True
 

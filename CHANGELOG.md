@@ -17,6 +17,7 @@ Desde la versión sin publicar, cada ejecución guarda en su log el commit y la 
 **No cambian los resultados**
 
 - Log con esquema fijo y cabecera por ejecución (#15), carpeta propia por ejecución (#3, #4) y configuración en `lib/config.py` (#18).
+- Varias peticiones simultáneas al LLM por proyecto con `REFACTOR_LLM_CONCURRENCY` (#46).
 - El analizador es un único proceso durante toda la ejecución, y los candidatos se miden en memoria (#45).
 - Los errores de escaneo se informan en lugar de perderse (#17).
 - Los ficheros Java conservan su codificación y sus saltos de línea.

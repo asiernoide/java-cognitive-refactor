@@ -3,21 +3,8 @@
 import codecs
 import io
 import re
+from dataclasses import dataclass
 from pathlib import Path
-
-
-def read_lines(path: Path) -> tuple[list[str], str]:
-    """Líneas del fichero, cada una con su salto original, y su codificación.
-
-    Solo cuentan como salto \\n, \\r\\n y \\r, igual que para JavaParser: con otros
-    separadores (p. ej. un salto de página) los números de línea no coincidirían.
-    """
-    raw = path.read_bytes()
-    try:
-        text, encoding = raw.decode("utf-8"), "utf-8"
-    except UnicodeDecodeError:
-        text, encoding = raw.decode("latin-1"), "latin-1"
-    return list(io.StringIO(text, newline="")), encoding
 
 
 def _java_escape(error: UnicodeError) -> tuple[str, int]:
@@ -29,8 +16,52 @@ def _java_escape(error: UnicodeError) -> tuple[str, int]:
 codecs.register_error("java-escape", _java_escape)
 
 
-def line_ending(line: str) -> str:
-    return line[len(line.rstrip("\r\n")):] or "\n"
+@dataclass(frozen=True)
+class JavaFile:
+    """Contenido de un fichero Java en memoria. Editarlo devuelve otro; nada se escribe
+    hasta llamar a `write`."""
+    text: str
+    encoding: str
+
+    @classmethod
+    def read(cls, path: Path) -> "JavaFile":
+        raw = path.read_bytes()
+        try:
+            return cls(raw.decode("utf-8"), "utf-8")
+        except UnicodeDecodeError:
+            return cls(raw.decode("latin-1"), "latin-1")
+
+    def write(self, path: Path) -> None:
+        path.write_bytes(self.text.encode(self.encoding, "java-escape"))
+
+    def _lines(self) -> list[str]:
+        """Líneas con su salto original.
+
+        Solo cuentan como salto \\n, \\r\\n y \\r, igual que para JavaParser: con otros
+        separadores (p. ej. un salto de página) los números de línea no coincidirían.
+        """
+        return list(io.StringIO(self.text, newline=""))
+
+    def source_of(self, method: dict) -> str:
+        """Código de un método, con saltos \\n."""
+        lines = self._lines()[method["method_start_line"] - 1:method["method_end_line"]]
+        return "".join(line.rstrip("\r\n") + "\n" for line in lines)
+
+    def with_candidate(self, method: dict, main_code: str, new_methods: list[str]) -> "JavaFile":
+        """El fichero con main_code en lugar del método y new_methods (si hay) justo
+        después, dentro de la clase."""
+        lines = self._lines()
+        start, end = method["method_start_line"] - 1, method["method_end_line"]
+        eol = lines[start][len(lines[start].rstrip("\r\n")):] or "\n"
+        indent = re.match(r"^[ \t]*", lines[start]).group(0)
+
+        replacement = [line + eol for line in reindent(main_code, indent)]
+        for new in new_methods:
+            replacement.append(eol)  # línea en blanco separadora
+            replacement.extend(line + eol for line in reindent(new, indent))
+        text = "".join([*lines[:start], *replacement, *lines[end:]])
+        # Tal como quedaría en disco, con los caracteres que no caben ya escapados
+        return JavaFile(text.encode(self.encoding, "java-escape").decode(self.encoding), self.encoding)
 
 
 def clean_code(content: str) -> str:
@@ -63,46 +94,6 @@ def reindent(code: str, base_indent: str) -> list[str]:
         else:
             out.append("")
     return out
-
-
-def with_candidate(full_path: Path, base: dict, main_code: str,
-                   new_methods: list[str]) -> tuple[bytes, str] | None:
-    """Contenido del fichero, y su codificación, con main_code en lugar del método original
-    y new_methods (si hay) justo después, dentro de la clase. No escribe nada.
-
-    None si las líneas de `base` no están en el fichero.
-    """
-    start, end = base["method_start_line"], base["method_end_line"]
-    lines, encoding = read_lines(full_path)
-    if start < 1 or end > len(lines):
-        return None
-    eol = line_ending(lines[start - 1])
-    base_indent = re.match(r"^[ \t]*", lines[start - 1]).group(0)
-    block = reindent(main_code, base_indent)
-
-    replacement = [l + eol for l in block]
-    for nm in new_methods or []:
-        nm_block = reindent(nm, base_indent)
-        replacement.append(eol)  # línea en blanco separadora
-        replacement.extend(l + eol for l in nm_block)
-
-    lines[start - 1:end] = replacement
-    return "".join(lines).encode(encoding, "java-escape"), encoding
-
-
-def apply_candidate(full_path: Path, base: dict, main_code: str, new_methods: list[str]) -> bool:
-    """Escribe en el fichero el resultado de `with_candidate`. Devuelve True si se aplicó."""
-    changed = with_candidate(full_path, base, main_code, new_methods)
-    if changed is None:
-        return False
-    full_path.write_bytes(changed[0])
-    return True
-
-
-def extract_source(full_path: Path, base: dict) -> str:
-    lines, _encoding = read_lines(full_path)
-    start, end = base["method_start_line"], base["method_end_line"]
-    return "".join(line.rstrip("\r\n") + "\n" for line in lines[start - 1:end])
 
 
 def looks_like_java_method(code: str) -> bool:

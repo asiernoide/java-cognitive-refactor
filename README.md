@@ -8,7 +8,7 @@
 Sistema que detecta métodos Java con **complejidad cognitiva (CC)** excesiva y aplica sobre ellos técnicas de refactorización de forma automática para reducirla. El flujo completo funciona en dos fases:
 
 1. **Detección y clasificación.** Un analizador AST local (JavaParser) escanea los proyectos de `projects/`, detecta los métodos con `cognitive_complexity > CC_THRESHOLD` y extrae sus métricas estructurales. Sobre esas métricas, un clasificador determinista (`metrics_classifier.py`) asigna a cada método hasta **dos técnicas de refactorización candidatas** (sin leer el código fuente).
-2. **Refactorización con LLM.** Para cada método con técnicas candidatas, un LLM genera una versión refactorizada por técnica. Cada candidato se aplica sobre una **copia de trabajo** (`out/`, los proyectos originales quedan intactos), se miden las métricas resultantes y el cambio se deshace con `git`; solo se conserva el candidato que mejora el método original. Cada intento queda registrado en `data/refactor_log.jsonl`, que permite reanudar ejecuciones y generar un **dataset de entrenamiento** para modelos ML que predigan la técnica adecuada.
+2. **Refactorización con LLM.** Para cada método con técnicas candidatas, un LLM genera una versión refactorizada por técnica. Se mide cada candidato insertado en su fichero y solo se aplica, en una **copia de trabajo** (`out/`), el que mejora el método original. Los proyectos originales no se tocan. Cada intento queda registrado en `data/refactor_log.jsonl`, que permite reanudar ejecuciones y generar un **dataset de entrenamiento** para modelos ML que predigan la técnica adecuada.
 
 ![Diagrama de flujo del sistema: análisis y detección de métodos complejos, clasificación por heurístico de las técnicas candidatas y bucle de refactorización con LLM por método del dataset; el registro de refactorizaciones alimenta el dataset de entrenamiento.](docs/images/pipeline.png)
 
@@ -60,6 +60,7 @@ Con otro proveedor cambia también `LLM_BASE_URL` y `LLM_MODEL`, y deja `LLM_REA
 | `REFACTOR_MAX_CYCLO_DELTA_PCT` | `0` | Aumento máximo de ciclomática de un candidato, en % (0 = sin límite) |
 | `REFACTOR_SEED` | `42` | Semilla de los desempates |
 | `REFACTOR_MODE` | `batch` | `batch` (varios métodos por petición) o `stream` (una petición por método y técnica) |
+| `REFACTOR_LLM_CONCURRENCY` | `1` | Peticiones simultáneas al LLM dentro de un proyecto (con `run_parallel.py`, por worker) |
 | `REFACTOR_MAX_TOKENS` | `300000` | Límite de tokens de salida de una petición individual |
 | `REFACTOR_STREAM_TIMEOUT` | `1800` | Segundos máximos de una petición individual |
 | `REFACTOR_BATCH_MAX_TOKENS` | `300000` | Límite de tokens de salida de un lote |
@@ -152,6 +153,7 @@ Lee el dataset clasificado (`analysis/output/aggregated_method_data_metrics_labe
 - **Modos:** `REFACTOR_MODE` solo cambia cómo se pregunta al LLM. Con `batch`, varios métodos van en una petición y la respuesta es un JSON; el lote se divide según `REFACTOR_BATCH_MAX_METHODS` y `REFACTOR_BATCH_OUTPUT_BUDGET` para que la respuesta no se trunque. Con `stream` hay una petición por método y técnica.
 - **Reintentos:** iguales en los dos modos. Cada técnica rechazada (no parsea, cambia la firma, falta en la respuesta…) se repite con su error exacto hasta `REFACTOR_BATCH_RETRIES` veces. Si un lote se queda sin respuesta utilizable, se repite por mitades. En batch, lo que siga fallando tiene un último intento individual (`REFACTOR_STREAM_FALLBACK`). Los métodos que acaban sin candidato (`no_valid_candidate` o `llm_error`) se vuelven a intentar al reanudar.
 - **Ejecución paralela:** `run_parallel.py` reparte los proyectos entre N workers, de forma que tengan un número parecido de métodos con técnica, y fusiona después los logs parciales. Un proyecto no se divide entre workers, así que el más grande marca la duración mínima. `--projects a,b` limita la ejecución a esos proyectos. Cada worker tiene su propio log, pero **todos comparten el directorio de copias** (`WORK_DIR`, o `WORK_DIR/<run-id>` con `--run-id`): no se pisan porque cada proyecto lo procesa un solo worker. Las opciones de aislamiento son las mismas que en `refactor_loop.py`:
+- **Peticiones simultáneas:** `REFACTOR_LLM_CONCURRENCY=N` hace hasta N peticiones al LLM a la vez dentro de cada proyecto. Las decisiones se toman siempre en el mismo orden, así que el resultado no cambia. El total es N por el número de workers: comprueba el límite de tu proveedor. Si se interrumpe, se pierden las respuestas que aún no se hayan decidido (como mucho 3·N lotes).
 
 ```bash
 python run_parallel.py -n 4 [--run-id <nombre>] [--fresh] [--dry-run --limit N] [--resume F]

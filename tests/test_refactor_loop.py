@@ -13,6 +13,8 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
@@ -770,6 +772,53 @@ class RobustnessTests(HarnessMixin, TempDirTestCase):
                            unusable_batches=True).run(mode="batch")
         self.assertEqual(run.status("trimAll"), ACCEPTED)
         self.assertIn("single", {c.kind for c in run.llm.calls})
+
+
+@requires_java
+@requires_git
+class ConcurrencyTests(HarnessMixin, TempDirTestCase):
+    """Con varias peticiones a la vez el resultado es el mismo y se tarda menos (#46)."""
+
+    NAMES = {"trimAll": "trim", "upperAll": "toUpperCase", "lowerAll": "toLowerCase", "stripAll": "strip"}
+
+    def test_same_result_in_less_time(self):
+        def rewrite(call):
+            threading.Event().wait(0.5)       # el arnés anula time.sleep
+            if call.method == "upperAll" and call.attempt == 0:
+                return "nada"                 # el reintento también va en paralelo
+            return stream_version(call.method, self.NAMES[call.method])
+
+        results, seconds = [], []
+        for concurrency in (1, 4):
+            run = self.harness(rewrite, {name: [MAP] for name in self.NAMES})
+            start = time.perf_counter()
+            run.run(REFACTOR_LLM_CONCURRENCY=concurrency)
+            seconds.append(time.perf_counter() - start)
+            decisions = [{k: v for k, v in e.items() if k != "timestamp"} for e in run.events("decision")]
+            results.append((run.work_text(), run.refactor_commits(), decisions))
+        self.assertEqual(*results)
+        self.assertEqual(len(results[0][1]), 4)
+        # 5 peticiones: 2,5 s de una en una; 1 s con cuatro a la vez (hay un reintento)
+        self.assertLess(seconds[1], seconds[0] - 1)
+
+    def test_two_methods_cannot_add_the_same_helper(self):
+        """Los dos se generan a partir del mismo fichero, pero el segundo ya no cabe."""
+        helper = "private String clean(String s) { return s.trim(); }"
+
+        def rewrite(call):
+            if call.method == "upperAll" and call.kind == "single":
+                return stream_version("upperAll", "toUpperCase")
+            return (stream_version(call.method, "trim").replace("String::trim", "this::clean"), [helper])
+
+        run = self.harness(rewrite, {"trimAll": [EXTRACT], "upperAll": [EXTRACT, MAP]})
+        run.llm.rewrite = lambda call: (rewrite(call) if call.technique == EXTRACT
+                                        else stream_version("upperAll", "toUpperCase"))
+        run.run(mode="batch")
+        self.assertEqual(run.work_text().count("String clean("), 1)
+        self.assertEqual((run.status("trimAll"), run.status("upperAll")), (ACCEPTED, ACCEPTED))
+        rejected = [e["reason"] for e in run.events("candidate") if not e["valid"]]
+        self.assertEqual(len(rejected), 1)
+        self.assertRegex(rejected[0], "otro método del fichero.*ya existen.*clean")
 
 
 @requires_java
