@@ -42,7 +42,8 @@ from lib.generation import BatchCalls, Method, Request, SingleCalls
 from lib.java_source import JavaFile
 from lib.progress import Progress
 from lib.refactor_log import CANDIDATE, FILTER, RUN_CONFIG, TESTS
-from lib.techniques import TARGETS, alternatives, is_alternative
+from lib.techniques import TARGETS, candidates_to_request, is_alternative
+from metrics_classifier import classify_from_metrics
 
 
 class NotPrepared(Exception):
@@ -56,11 +57,30 @@ class NotPrepared(Exception):
 
 @dataclass
 class Outcome:
-    """Lo que se ha conseguido de un método hasta ahora."""
-    method: Method
+    """Lo que se ha conseguido de un método en un paso. Solo hay más de uno con
+    REFACTOR_MAX_STEPS > 1."""
+    method: Method                                        # lo que se refactoriza en este paso
+    base_cyclo: int                                       # ciclomática del método del dataset
+    # Métricas de todo el código del método antes de este paso, y sus métodos: el del dataset
+    # y los que se le hayan extraído
+    total: dict[str, int]
+    own: frozenset
     candidates: list[dict] = field(default_factory=list)
     failed: dict[str, str] = field(default_factory=dict)  # técnica sin candidato: motivo
     answered: bool = False                                # el LLM ha devuelto algo para él
+    # Paso siguiente. Parte del código que deja `continues`, uno de los candidatos
+    following: "Outcome | None" = None
+    continues: dict | None = None
+
+    @classmethod
+    def first(cls, method: Method) -> "Outcome":
+        total = {short: int(method.base[metric]) for short, metric in candidates.METRICS.items()}
+        return cls(method, method.cyclo, total, frozenset([candidates.method_id(method.base)]))
+
+    def total_with(self, candidate: dict) -> dict[str, int]:
+        """Métricas de todo el código del método si se aplica el candidato."""
+        return {short: self.total[short] - int(self.method.base[metric]) + candidate[short]
+                for short, metric in candidates.METRICS.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -85,8 +105,8 @@ def prepare(cfg: config.Config, project: str, work_path: Path, row) -> Method:
     recommended = techniques_for(row)
     if not recommended:
         raise NotPrepared("no_technique")
-    # El baseline trabaja con los mismos métodos y el mismo número de candidatos
-    techniques = alternatives(len(recommended)) if cfg.strategy == "baseline" else recommended
+    # Con cualquier estrategia se procesan los mismos métodos
+    techniques = candidates_to_request(cfg.strategy, recommended)
 
     original_path = cfg.projects_dir / project / rel_file
     original = ast.analyze_method(str(original_path), start_line)
@@ -125,6 +145,8 @@ class Loop:
         # Último intento individual de lo que un lote no consigue
         self.fallback = SingleCalls(client, cfg, log, origin="stream_fallback") \
             if cfg.mode == "batch" and cfg.stream_fallback else None
+        # Con `combined`, REFACTOR_MAX_STEPS es el límite de transformaciones de una petición
+        self.max_steps = 1 if cfg.strategy == "combined" else cfg.max_steps
 
     def generate(self, methods: list[Method]) -> list[Outcome]:
         """Pide y mide los refactors de un grupo de métodos.
@@ -132,9 +154,19 @@ class Loop:
         No depende de lo que se haya aplicado a otros métodos ni toca la copia de trabajo,
         así que varios grupos se pueden generar a la vez en hilos distintos.
         """
-        outcomes = [Outcome(m) for m in methods]
-        rejected = self._round(self.generator, outcomes, {i: Request(m, m.techniques)
-                                                          for i, m in enumerate(methods)})
+        outcomes = pending = [Outcome.first(m) for m in methods]
+        self._generate_step(pending)
+        for _ in range(self.max_steps - 1):
+            pending = [o.following for o in pending if self._continue(o)]
+            if not pending:
+                break
+            self._generate_step(pending)
+        return outcomes
+
+    def _generate_step(self, outcomes: list[Outcome]) -> None:
+        """Pide y mide los candidatos de un paso de cada método, con sus reintentos."""
+        rejected = self._round(self.generator, outcomes, {i: Request(o.method, o.method.techniques)
+                                                          for i, o in enumerate(outcomes)})
         for _ in range(self.cfg.retries):
             if not rejected:
                 break
@@ -143,7 +175,33 @@ class Loop:
         if self.fallback:
             self._round(self.fallback, outcomes, {i: Request(o.method, tuple(o.failed))
                                                   for i, o in enumerate(outcomes) if o.failed})
-        return outcomes
+
+    def _continue(self, outcome: Outcome) -> bool:
+        """Prepara el paso siguiente de un método, si hace falta y se puede.
+
+        Hace falta si el mejor candidato mejora el método pero deja código, en él o en los
+        métodos extraídos, con CC > CC_THRESHOLD. Sigue con el de más CC para el que el
+        clasificador recomiende alguna técnica con sus métricas de ahora.
+        """
+        best, score, _allowed = self._select(outcome)
+        if best is None or score <= 0:
+            return False
+        method, own = outcome.method, outcome.own | set(best["helpers"])
+        measured = ast.analyze_source(best["file"].text)
+        complex_ones = [m for m in measured if candidates.method_id(m) in own
+                        and int(m["cognitive_complexity"]) > self.cfg.cc_threshold
+                        and candidates.find_method(measured, candidates.method_id(m))]
+        for m in sorted(complex_ones, key=lambda m: -int(m["cognitive_complexity"])):
+            recommended = techniques_for(classify_from_metrics(m))
+            if recommended:
+                outcome.continues = best
+                outcome.following = Outcome(
+                    Method(method.project, method.work_path, method.file, method.start_line,
+                           candidates_to_request(self.cfg.strategy, recommended), recommended, m,
+                           best["file"], method.step + 1, method.where["signature"]),
+                    outcome.base_cyclo, outcome.total_with(best), own)
+                return True
+        return False
 
     def _round(self, generator, outcomes: list[Outcome], requests: dict[int, Request]) -> dict[int, Request]:
         """Pide al LLM lo que falta y lo evalúa. Actualiza `outcomes` y devuelve lo que se
@@ -177,8 +235,8 @@ class Loop:
                 continue
             self._count("candidatos")
             try:
-                _file, measured = candidates.insert(method.original, candidates.method_id(method.base),
-                                                    p.main_method, p.new_methods)
+                file, measured = candidates.insert(method.original, candidates.method_id(method.base),
+                                                   p.main_method, p.new_methods)
             except InvalidCandidate as e:
                 errors[p.technique] = str(e)
                 self.log.rejected(**entry, reason=str(e))
@@ -186,7 +244,7 @@ class Loop:
             solved.add(p.technique)
             outcome.candidates.append({"technique": p.technique, "origin": p.origin,
                                        "declared": declared, "tokens": p.tokens, "code": p.main_method,
-                                       "new_methods": p.new_methods, **measured})
+                                       "new_methods": p.new_methods, "file": file, **measured})
         for technique in request.techniques:
             if technique not in solved | errors.keys() | unanswered.keys():
                 errors[technique] = "el LLM no devolvió ningún refactor con esta técnica"
@@ -199,7 +257,7 @@ class Loop:
         """Elige el mejor candidato por score, lo aplica si compensa y registra la decisión."""
         method = outcome.method
         status, fields = self._choose(outcome)
-        if self.cfg.strategy == "baseline":
+        if self.cfg.strategy != "recommended":
             fields["recommended"] = list(method.recommended)
         self.log.decision(**method.where, status=status, base_cc=method.cc,
                           base_cyclo=method.cyclo, **fields)
@@ -227,6 +285,20 @@ class Loop:
                                   origin=c["origin"], reason=f"tras refactorizar otro método del fichero: {e}")
         outcome.candidates = valid
 
+    def _select(self, outcome: Outcome) -> tuple[dict | None, float, list[dict]]:
+        """Mejor candidato de un paso, su score y todos los candidatos entre los que se elige.
+
+        Quedan fuera los que superan REFACTOR_MAX_CYCLO_DELTA_PCT (0 = sin límite), que se
+        mide sobre todo el código del método y frente al original.
+        """
+        method, limit = outcome.method, self.cfg.max_cyclo_delta_pct
+        reference = max(1, outcome.base_cyclo)
+        allowed = [c for c in outcome.candidates if limit <= 0
+                   or (outcome.total_with(c)["cyclo"] - reference) / reference * 100 <= limit]
+        rng = scoring.method_rng(self.cfg.seed, (method.project, method.file, method.start_line))
+        best, score = scoring.select_best(allowed, method.cc, method.cyclo, self.cfg.cyclo_penalty, rng)
+        return best, score, allowed
+
     def _choose(self, outcome: Outcome) -> tuple[str, dict]:
         """Estado final del método y los demás campos de su decisión."""
         method = outcome.method
@@ -237,50 +309,46 @@ class Loop:
                 return "llm_error", {"reason": f"el LLM no ha dado ninguna respuesta utilizable: {reasons}"}
             return "no_valid_candidate", {"reason": f"ninguna técnica dio un candidato válido: {reasons}"}
 
-        allowed = self._within_cyclo_limit(method, outcome.candidates)
-        if not allowed:
+        best, score, allowed = self._select(outcome)
+        if best is None:
             return "keep_original", {
                 "decision": "keep_original",
                 "reason": "todos los candidatos superan el límite de ciclomática (safety)"}
-
-        rng = scoring.method_rng(self.cfg.seed, (method.project, method.file, method.start_line))
-        best, score = scoring.select_best(allowed, method.cc, method.cyclo, self.cfg.cyclo_penalty, rng)
         if score <= 0:
-            self._log_candidates(method, allowed, applied=None)
+            self._log_candidates(outcome, allowed, applied=None)
             return "keep_original", {
                 "decision": "keep_original", "best_technique": best["technique"], "score": score,
                 "reason": f"ninguna versión merece la pena (mejor score {score:.2f} <= 0)"}
 
-        applied = self._apply(method, best)
-        self._log_candidates(method, allowed, applied=best if applied else None)
+        # Pasos siguientes, si se han generado a partir de este mismo candidato
+        steps, last = [(outcome, best)], outcome
+        while best is not None and best is last.continues:
+            last = last.following
+            best, step_score, _allowed = self._select(last)
+            if step_score <= 0:
+                best = None  # el último paso no mejora: solo queda en el log
+            steps.append((last, best))
+        applied, fields = self._apply(steps)
+        for i, (step, chosen) in enumerate(steps):
+            self._log_candidates(step, self._select(step)[2], applied=chosen if i < applied else None)
         if not applied:
-            return "apply_failed", {"best_technique": best["technique"], "score": score,
+            return "apply_failed", {"best_technique": steps[0][1]["technique"], "score": score,
                                     "reason": "no se pudo aplicar el cambio"}
         # La decisión no repite los campos candidate_* del candidato aplicado (es el de
         # kept=true); solo los resume como chosen_* (ver docs/log-schema.md).
         dry_run = self.log.dry_run
         return refactor_log.ACCEPTED_DRY_RUN if dry_run else refactor_log.ACCEPTED, {
-            "decision": "kept(dry-run)" if dry_run else "kept+commit",
-            "technique": best["technique"], **best["declared"], "chosen_cc": best["cc"], "chosen_cyclo": best["cyclo"],
-            "chosen_loc": best["loc"], "chosen_invocations": best["invocations"], "score": score}
+            "decision": "kept(dry-run)" if dry_run else "kept+commit", **fields}
 
-    def _within_cyclo_limit(self, method: Method, found: list[dict]) -> list[dict]:
-        """Candidatos que respetan REFACTOR_MAX_CYCLO_DELTA_PCT (0 = sin límite)."""
-        limit = self.cfg.max_cyclo_delta_pct
-        if limit <= 0:
-            return found
-        reference = max(1, method.cyclo)
-        allowed = [c for c in found if (c["cyclo"] - reference) / reference * 100 <= limit]
-        if allowed and len(allowed) < len(found):
+    def _log_candidates(self, outcome: Outcome, allowed: list[dict], applied: dict | None) -> None:
+        """Registra los candidatos válidos de un paso con su score; `kept` solo es True en el
+        que se aplica (en ninguno si el método se queda como estaba)."""
+        method = outcome.method
+        if 0 < len(allowed) < len(outcome.candidates):
             self.log.write(FILTER, **method.where, base_cc=method.cc, base_cyclo=method.cyclo,
-                           discarded=[c["technique"] for c in found if c not in allowed],
-                           reason=f"descartados candidatos con Δciclomática > {limit}%")
-        return allowed
-
-    def _log_candidates(self, method: Method, found: list[dict], applied: dict | None) -> None:
-        """Registra cada candidato válido con su score; `kept` solo es True en el que se
-        aplica al método (en ninguno si el método se queda como estaba)."""
-        for c in found:
+                           discarded=[c["technique"] for c in outcome.candidates if c not in allowed],
+                           reason=f"descartados candidatos con Δciclomática > {self.cfg.max_cyclo_delta_pct}%")
+        for c in allowed:
             tokens = {"tokens": c["tokens"]} if c["tokens"] is not None else {}
             self.log.write(CANDIDATE, **method.where, technique=c["technique"], **c["declared"],
                            origin=c["origin"],
@@ -292,23 +360,49 @@ class Loop:
                            new_method_count=c["new_method_count"], score=c["score"], **tokens,
                            valid=True, kept=(c is applied))
 
-    def _apply(self, method: Method, best: dict) -> bool:
-        """Escribe el candidato elegido y lo commitea (en un dry-run, solo comprueba que se puede)."""
+    def _apply(self, steps: list[tuple[Outcome, dict | None]]) -> tuple[int, dict]:
+        """Escribe los refactors elegidos, uno sobre otro, y los commitea juntos (en un
+        dry-run, solo comprueba que se puede).
+
+        Devuelve cuántos se han aplicado y los campos de la decisión. Pueden ser menos de los
+        elegidos si otro método del fichero ha cambiado mientras tanto y uno ya no cabe.
+        """
+        method = steps[0][0].method
         full_path = method.work_path / method.file
-        try:
-            changed, _measured = candidates.insert(JavaFile.read(full_path), candidates.method_id(method.base),
-                                                   best["code"], best["new_methods"])
-        except InvalidCandidate:
-            return False
+        file, done = JavaFile.read(full_path), []
+        for step, best in steps:
+            if best is None:
+                break
+            try:
+                file, _measured = candidates.insert(file, candidates.method_id(step.method.base),
+                                                    best["code"], best["new_methods"])
+            except InvalidCandidate:
+                break
+            done.append((step, best))
+        if not done:
+            return 0, {}
+
+        last, best = done[-1]
+        total, own = last.total_with(best), last.own | set(best["helpers"])
+        techniques = [c["technique"] for _step, c in done]
+        fields = {
+            "technique": techniques[0],
+            **({"declared_technique": ", ".join(c["declared"]["declared_technique"] for _step, c in done)}
+               if best["declared"] else {}),
+            **({"steps": len(done), "techniques": techniques} if self.max_steps > 1 else {}),
+            "chosen_cc": total["cc"], "chosen_cyclo": total["cyclo"], "chosen_loc": total["loc"],
+            "chosen_invocations": total["invocations"],
+            "chosen_max_cc": max(int(m["cognitive_complexity"]) for m in ast.analyze_source(file.text)
+                                 if candidates.method_id(m) in own),
+            "score": round(scoring.score(method.cc, method.cyclo, total["cc"], total["cyclo"],
+                                         self.cfg.cyclo_penalty), 3)}
         if not self.log.dry_run:
-            changed.write(full_path)
-            name = "baseline" if is_alternative(best["technique"]) \
-                else best["technique"].removeprefix("refactor_")
-            workspace.git_commit(
-                method.work_path,
-                f"refactor: {name} CC {method.cc}->{best['cc']} "
-                f"{method.file} {method.base['method_signature']}", method.file)
-        return True
+            file.write(full_path)
+            names = dict.fromkeys("baseline" if is_alternative(t) else t.removeprefix("refactor_")
+                                  for t in techniques)
+            workspace.git_commit(method.work_path, f"refactor: {'+'.join(names)} CC {method.cc}->{total['cc']} "
+                                                   f"{method.file} {method.base['method_signature']}", method.file)
+        return len(done), fields
 
     # --- Un proyecto ---------------------------------------------------------
 
@@ -486,7 +580,7 @@ def main():
     print(f"  WORK_DIR={work_dir} CC_THRESHOLD={cfg.cc_threshold} "
           f"CYCLO_PENALTY={cfg.cyclo_penalty} MAX_CYCLO_DELTA_PCT={cfg.max_cyclo_delta_pct} "
           f"SEED={cfg.seed} REFACTOR_MAX_TOKENS={cfg.max_tokens} RUN_TESTS={cfg.run_tests}")
-    print(f"  ESTRATEGIA={cfg.strategy} MODO={cfg.mode} LLM_CONCURRENCY={cfg.llm_concurrency}"
+    print(f"  ESTRATEGIA={cfg.strategy} PASOS={cfg.max_steps} MODO={cfg.mode} LLM_CONCURRENCY={cfg.llm_concurrency}"
           + (f" BATCH_MAX_TOKENS={cfg.batch_max_tokens}" if cfg.mode == "batch" else ""))
     print(f"  LLM: {client.base_url}  model={client.model}  "
           f"reasoning_effort={client.reasoning_effort}")

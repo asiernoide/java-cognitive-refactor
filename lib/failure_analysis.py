@@ -23,7 +23,7 @@ import pandas as pd
 
 from lib import config, refactor_log
 from lib.refactor_log import CANDIDATE, method_key
-from lib.techniques import TARGETS, is_alternative
+from lib.techniques import TARGETS, is_free
 from metrics_classifier import extract_method_conditions
 
 # Motivo registrado en el log -> causa. Vale la primera que coincide.
@@ -122,7 +122,7 @@ def technique_table(entries: list[dict]) -> tuple[list[str], list[list]]:
     candidates = [e for e in refactor_log.without_dry_runs(entries)
                   if refactor_log.event_of(e) == CANDIDATE]
     present = {e.get("technique") for e in candidates}
-    known = [*(t for t in TARGETS if t in present), *sorted(filter(is_alternative, present))]
+    known = [*(t for t in TARGETS if t in present), *sorted(filter(is_free, present))]
     counts = Counter((cause_of(e.get("reason")), e.get("technique")) for e in candidates
                      if e.get("valid") is not True and e.get("technique") in known)
     generated = Counter(e.get("technique") for e in candidates)

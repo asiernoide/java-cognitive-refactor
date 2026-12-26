@@ -74,8 +74,9 @@ def main() -> None:
                         help="CSV de salida")
     args = parser.parse_args()
 
-    if (last_run_config(read_log(Path(args.log))) or {}).get("strategy") == "baseline":
-        sys.exit(f"ERROR: {args.log} es de REFACTOR_STRATEGY=baseline: sus refactors no "
+    strategy = (last_run_config(read_log(Path(args.log))) or {}).get("strategy") or "recommended"
+    if strategy != "recommended":
+        sys.exit(f"ERROR: {args.log} es de REFACTOR_STRATEGY={strategy}: sus refactors no "
                  f"corresponden a una de las técnicas del dataset")
     status = load_chosen_technique(Path(args.log))
     print(f"Log: {args.log}")

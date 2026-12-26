@@ -73,6 +73,8 @@ def measure(before: list[dict], after: list[dict], target: tuple[str, str],
         result[f"main_{short}"] = int(main[metric])
         result[f"extracted_{short}"] = extracted
         result[short] = int(main[metric]) + extracted
+    result["max_cc"] = max(int(m["cognitive_complexity"]) for m in (main, *helpers))
+    result["helpers"] = [method_id(m) for m in helpers]
     return result
 
 

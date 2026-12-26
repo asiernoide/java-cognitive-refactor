@@ -103,7 +103,8 @@ def forget(path: Path, projects: set[str] | None = None) -> None:
 # Parámetros que cambian el resultado: dos ejecuciones con valores distintos no se
 # pueden mezclar en un mismo log.
 RESULT_SETTINGS = {"cyclo_penalty": "λ", "max_cyclo_delta_pct": "límite de ciclomática (%)",
-                   "seed": "semilla", "strategy": "estrategia", "mode": "modo", "model": "modelo",
+                   "seed": "semilla", "strategy": "estrategia",
+                   "max_steps": "pasos", "mode": "modo", "model": "modelo",
                    "temperature": "temperatura", "reasoning_effort": "reasoning_effort"}
 
 
@@ -241,7 +242,7 @@ def summarize(entries: list[dict], cc_threshold: int = 15,
     entries = without_dry_runs(entries)
     events = Counter(event_of(e) for e in entries)
     valid = valid_candidates(entries)
-    pairs = {(e.get("project"), e.get("file"), e.get("start_line"), e.get("technique"))
+    pairs = {(e.get("project"), e.get("file"), e.get("start_line"), e.get("step"), e.get("technique"))
              for e in valid}
     llm = [e for e in entries if event_of(e) == LLM_CALL]
     final = final_decisions(entries)

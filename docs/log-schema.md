@@ -21,9 +21,9 @@ Desde el esquema **v2** cada entrada declara qué es (`event`) y con qué versi�
 
 Primera línea que escribe cada ejecución (también cada worker de `run_parallel.py`). Guarda lo necesario para saber cómo se generó el log:
 
-`run_id`, `cyclo_penalty` (λ), `max_cyclo_delta_pct`, `cc_threshold`, `seed`, `strategy` (`recommended`/`baseline`), `mode` (`stream`/`batch`), `model`, `base_url`, `temperature`, `reasoning_effort`, `max_tokens`, `llm_concurrency` (peticiones simultáneas), `retries` (reintentos de cada técnica), `batch_max_tokens`, `batch_max_methods` y `stream_fallback` (solo en batch), `projects`, `methods_file` (nombre de la lista de métodos), `limit`, `dry_run`, `git_commit` y `git_dirty` (commit del bucle y si tenía cambios sin commitear).
+`run_id`, `cyclo_penalty` (λ), `max_cyclo_delta_pct`, `cc_threshold`, `seed`, `strategy` (`recommended`/`baseline`/`combined`), `max_steps`, `mode` (`stream`/`batch`), `model`, `base_url`, `temperature`, `reasoning_effort`, `max_tokens`, `llm_concurrency` (peticiones simultáneas), `retries` (reintentos de cada técnica), `batch_max_tokens`, `batch_max_methods` y `stream_fallback` (solo en batch), `projects`, `methods_file` (nombre de la lista de métodos), `limit`, `dry_run`, `git_commit` y `git_dirty` (commit del bucle y si tenía cambios sin commitear).
 
-Al reanudar, el bucle compara su configuración con la última cabecera del log. Si cambia λ, `max_cyclo_delta_pct`, la semilla, la estrategia, el modo, el modelo, la temperatura o `reasoning_effort`, se detiene (salvo con `--force-resume`). Si solo cambia el commit, avisa. Las cabeceras de un `--dry-run` no cuentan.
+Al reanudar, el bucle compara su configuración con la última cabecera del log. Si cambia λ, `max_cyclo_delta_pct`, la semilla, la estrategia, los pasos, el modo, el modelo, la temperatura o `reasoning_effort`, se detiene (salvo con `--force-resume`). Si solo cambia el commit, avisa. Las cabeceras de un `--dry-run` no cuentan.
 
 ### `llm_call`: una petición al LLM
 
@@ -63,7 +63,9 @@ Un candidato puede ser:
 
 `kept` es `true` **solo** en el candidato que se aplicó al método; si el método se queda como estaba, ningún candidato lo tiene.
 
-Con `REFACTOR_STRATEGY=baseline`, `technique` es `alternative_1`, `alternative_2`…, y `declared_technique` es la descripción que da el LLM de lo que ha hecho. La decisión lleva además `recommended`: las técnicas que recomendaba el clasificador.
+Con `REFACTOR_STRATEGY=baseline`, `technique` es `alternative_1`, `alternative_2`…; con `combined`, es `combined`. En los dos casos `declared_technique` es la descripción que da el LLM de lo que ha hecho. La decisión lleva además `recommended`: las técnicas que recomendaba el clasificador.
+
+Con `REFACTOR_MAX_STEPS` > 1, los eventos `llm_call`, `candidate` y `filter` de los pasos siguientes al primero llevan `step` (2, 3…). Los de un método concreto llevan además `target`: la firma del método que se refactoriza en ese paso, que puede ser uno extraído antes. En ellos `base_cc`, `base_cyclo` y `candidate_*` se refieren a `target`; `signature` y `start_line` siguen siendo los del método del dataset.
 
 ### `filter`: candidatos descartados por el límite de ciclomática
 
@@ -85,7 +87,7 @@ Una por método y pase. `status` es el resultado y es lo único que lee la reanu
 | `llm_error` | El LLM no dio ninguna respuesta utilizable para el método (error HTTP, respuesta truncada o sin el JSON pedido) | Sí |
 | `not_found` | El método no se localiza en el original o en la copia | Sí |
 
-Con `kept`, la decisión resume el candidato aplicado con campos propios, **no** con los `candidate_*` del candidato: `technique`, `decision` (`kept+commit` o `kept(dry-run)`), `base_cc`, `base_cyclo`, `chosen_cc`, `chosen_cyclo`, `chosen_loc`, `chosen_invocations` y `score`. Con `keep_original` y `apply_failed` lleva `best_technique` y `score` del mejor candidato. Las decisiones no llevan `valid`.
+Con `kept`, la decisión resume el candidato aplicado con campos propios, **no** con los `candidate_*` del candidato: `technique`, `decision` (`kept+commit` o `kept(dry-run)`), `base_cc`, `base_cyclo`, `chosen_cc`, `chosen_cyclo`, `chosen_loc`, `chosen_invocations`, `chosen_max_cc` (la CC del método con más CC entre el principal y los nuevos) y `score`. Con varios pasos hay **una sola decisión**, con el resultado de todos: `steps` es cuántos se aplicaron, `techniques` sus técnicas en orden y `technique` la del primero. Con `keep_original` y `apply_failed` lleva `best_technique` y `score` del mejor candidato. Las decisiones no llevan `valid`.
 
 Al reanudar, un método puede tener varias decisiones (p. ej. `llm_error` y después `kept`): vale la **última**.
 

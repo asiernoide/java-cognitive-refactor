@@ -17,7 +17,7 @@ from lib.java_source import JavaFile, clean_code
 from lib.llm_client import LLMError
 from lib.refactor_log import LLM_CALL
 from lib.run_log import RunLog
-from lib.techniques import is_alternative
+from lib.techniques import is_free
 
 # Veces que se hace una petición si el fallo es pasajero (el cliente ya reintenta por su
 # cuenta los errores HTTP; esto cubre además las respuestas que no traen el JSON pedido).
@@ -31,10 +31,12 @@ class Method:
     work_path: Path
     file: str
     start_line: int        # en el proyecto original: identifica el método en el log
-    techniques: tuple[str, ...]   # lo que se pide al LLM: técnicas o alternativas (baseline)
+    techniques: tuple[str, ...]   # candidatos que se piden al LLM: técnicas, salvo en otras estrategias
     recommended: tuple[str, ...]  # técnicas recomendadas
     base: dict             # métricas y firma en la copia
-    original: JavaFile     # el fichero de la copia antes de este pase
+    original: JavaFile     # el fichero antes de refactorizarlo
+    step: int = 1          # paso, si se encadenan refactors (REFACTOR_MAX_STEPS)
+    dataset_signature: str | None = None  # firma del método del dataset, si en este paso es otro
 
     @property
     def source(self) -> str:
@@ -51,8 +53,10 @@ class Method:
     @property
     def where(self) -> dict:
         """Campos que identifican el método en el log."""
+        signature = self.base["method_signature"]
         return {"project": self.project, "file": self.file, "start_line": self.start_line,
-                "signature": self.base["method_signature"]}
+                "signature": self.dataset_signature or signature,
+                **({"step": self.step, "target": signature} if self.step > 1 else {})}
 
 
 @dataclass(frozen=True)
@@ -72,7 +76,7 @@ class Proposal:
     new_methods: list[str]
     origin: str                 # petición que lo generó (ver docs/log-schema.md)
     tokens: int | None = None   # solo si la petición generó este refactor y nada más
-    declared: str | None = None  # baseline: técnica que el LLM dice haber usado
+    declared: str | None = None  # qué dice haber usado el LLM, si no se le indica la técnica
 
 
 @dataclass
@@ -113,8 +117,8 @@ def _ask(log: RunLog, where: dict, call):
 
 
 def _declared(answer: dict, technique: str) -> str | None:
-    """Técnica que el LLM dice haber usado en una alternativa del baseline."""
-    return str(answer.get("technique") or "") if is_alternative(technique) else None
+    """Lo que el LLM dice haber hecho, si no se le ha indicado la técnica."""
+    return str(answer.get("technique") or "") if is_free(technique) else None
 
 
 class SingleCalls:
@@ -140,8 +144,9 @@ class SingleCalls:
     def _one(self, request: Request, technique: str) -> Proposal:
         method, retry = request.method, request.errors is not None
         messages = prompts.single_messages(technique, method.base["method_signature"], method.source,
-                                           (request.errors or {}).get(technique))
-        as_json = technique == "refactor_extract_method" or is_alternative(technique)
+                                           (request.errors or {}).get(technique),
+                                           method.recommended, self.cfg.max_steps)
+        as_json = technique == "refactor_extract_method" or is_free(technique)
         chat = self.client.chat_json if as_json else self.client.chat
         answer, tokens = _ask(
             self.log, {**method.where, "technique": technique, "mode": "stream", "retry": retry},
@@ -168,23 +173,17 @@ class BatchCalls:
 
     def generate(self, requests: list[Request]) -> Answers:
         retry = requests[0].errors is not None
-        baseline = is_alternative(requests[0].techniques[0])
-        methods = []
-        for i, r in enumerate(requests):
-            methods.append({"id": i, "signature": r.method.base["method_signature"],
-                            "alternatives" if baseline else "techniques": list(r.techniques),
-                            "source": r.method.source})
-            if retry:
-                methods[-1]["errors"] = r.errors
         # Tiempo total según el tamaño de la salida: un Extract Method grande puede pasar de
         # 90.000 tokens. Un stream parado lo corta antes LLM_STALL_TIMEOUT.
         timeout = max(self.cfg.batch_timeout,
                       min(2400, int(self._output_tokens(requests) / 30) * 3 + 300))
         where = {"project": requests[0].method.project, "mode": "batch", "retry": retry,
                  "methods": len(requests), "start_lines": [r.method.start_line for r in requests]}
+        if requests[0].method.step > 1:
+            where["step"] = requests[0].method.step
         try:
             data, _tokens = _ask(self.log, where, lambda: self.client.chat_json(
-                prompts.batch_messages(methods), max_tokens=self.cfg.batch_max_tokens,
+                prompts.batch_messages(requests, self.cfg.max_steps), max_tokens=self.cfg.batch_max_tokens,
                 timeout=timeout, stream=True))
         except LLMError as e:
             if len(requests) == 1:
@@ -195,7 +194,7 @@ class BatchCalls:
         origin = "batch_retry" if retry else "batch"
         for r in data.get("refactors") or []:
             if isinstance(r, dict) and r.get("id") in range(len(requests)):
-                technique = str(r.get("alternative" if baseline else "technique"))
+                technique = prompts.candidate_name(r, requests[0].techniques[0])
                 answers.proposals.setdefault(r["id"], []).append(
                     Proposal(technique, r.get("main_method") or "", r.get("new_methods") or [],
                              origin, declared=_declared(r, technique)))
