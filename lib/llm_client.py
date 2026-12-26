@@ -2,14 +2,16 @@
 Cliente OpenAI-compatible para el LLM (contrato único: POST {base}/chat/completions,
 vale para OpenAI, OpenRouter, Ollama, etc.). Config vía variables de entorno LLM_*
 (LLM_BASE_URL, LLM_API_KEY, LLM_MODEL, LLM_TEMPERATURE, LLM_MAX_TOKENS,
-LLM_TIMEOUT, LLM_REASONING_EFFORT). Probe: python lib/llm_client.py
+LLM_TIMEOUT, LLM_STALL_TIMEOUT, LLM_REASONING_EFFORT). Probe: python lib/llm_client.py
 """
 
 import json
 import os
 import time
 import uuid
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 from dotenv import load_dotenv
@@ -47,16 +49,26 @@ SESSION_ID = _load_session_id()
 
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 
+# Espera máxima que se acepta en un Retry-After (segundos). Si el proveedor pide más
+# (p. ej. cuota agotada), se da el error en vez de dejar el bucle parado.
+MAX_RETRY_AFTER = 300
+
+# Proveedores que siempre exigen clave: sin ella no merece la pena empezar.
+_KEY_REQUIRED_HOSTS = {"api.openai.com", "openrouter.ai", "opencode.ai"}
+
 
 class LLMError(RuntimeError):
     """Error de la llamada al LLM (HTTP, conexión o formato).
 
-    `usage` son los tokens consumidos si el proveedor llegó a responder.
+    `usage` son los tokens consumidos si el proveedor llegó a responder. `retryable` indica
+    si repetir la misma petición puede funcionar: no con una petición rechazada, una
+    respuesta que no cabe en max_tokens o una generación que agota su tiempo.
     """
 
-    def __init__(self, message, usage=None):
+    def __init__(self, message, usage=None, retryable=True):
         super().__init__(message)
         self.usage = usage
+        self.retryable = retryable
 
 
 class LLMClient:
@@ -84,6 +96,11 @@ class LLMClient:
             reasoning_effort if reasoning_effort is not None
             else os.getenv("LLM_REASONING_EFFORT") or None
         )
+
+    @property
+    def missing_required_key(self) -> bool:
+        """No hay clave y el proveedor configurado la exige (un servidor local, no)."""
+        return not self.api_key and urlsplit(self.base_url).hostname in _KEY_REQUIRED_HOSTS
 
     def chat(self, messages, json_mode=False, temperature=None, max_tokens=None,
              reasoning_effort=None, timeout=None, stream=False):
@@ -153,30 +170,28 @@ class LLMClient:
         # TOTAL (que sí permite generaciones muy largas) lo vigila _consume_sse.
         stall_timeout = int(os.getenv("LLM_STALL_TIMEOUT", "120"))
         req_timeout = (15, stall_timeout) if stream else total_timeout
-        last_err = None
         for attempt in range(MAX_RETRIES + 1):
+            delay = 2 ** attempt
             try:
-                resp = requests.post(url, headers=headers, json=payload,
-                                     timeout=req_timeout)
-            except requests.RequestException as e:
-                last_err = LLMError(f"Error de conexión: {e}")
-                time.sleep(2 ** attempt)
-                continue
+                with requests.post(url, headers=headers, json=payload,
+                                   timeout=req_timeout, stream=stream) as resp:
+                    if resp.status_code == 200:
+                        if stream:
+                            return self._consume_sse(resp, total_timeout)
+                        return self._parse_response(resp)
+                    error = LLMError(f"HTTP {resp.status_code}: {resp.text[:400]}",
+                                     retryable=resp.status_code in _RETRY_STATUS)
+                    wait = _retry_after(resp)
+                    if wait is not None:
+                        delay = wait
+            except requests.RequestException as e:  # también si se corta a mitad del stream
+                error = LLMError(f"Error de conexión: {e}")
+            except LLMError as e:
+                error = e
 
-            if resp.status_code == 200:
-                if stream:
-                    return self._consume_sse(resp, total_timeout)
-                return self._parse_response(resp)
-
-            body = resp.text[:400]
-            if resp.status_code in _RETRY_STATUS:
-                last_err = LLMError(f"HTTP {resp.status_code}: {body}")
-                time.sleep(2 ** attempt)
-                continue
-
-            raise LLMError(f"HTTP {resp.status_code}: {body}")
-
-        raise last_err if last_err else LLMError("Error desconocido al llamar al LLM")
+            if not error.retryable or attempt == MAX_RETRIES or delay > MAX_RETRY_AFTER:
+                raise error
+            time.sleep(delay)
 
     @staticmethod
     def _parse_response(resp):
@@ -188,39 +203,73 @@ class LLMClient:
         """
         try:
             data = resp.json()
-            content = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            content = choice["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             raise LLMError(f"HTTP 200 con formato inesperado: {resp.text[:400]!r}") from None
+        _check_finish_reason(choice.get("finish_reason"), data.get("usage"))
         return content, data.get("usage")
 
     @staticmethod
     def _consume_sse(resp, timeout):
-        """Lee SSE acumulando content + usage, con guardia de reloj (evita streams silenciosos)."""
-        content = ""
+        """Lee SSE según llega acumulando content + usage. Corta al pasar `timeout` segundos
+        en total; los silencios los corta el timeout de lectura del socket."""
+        content = []
         usage = None
-        deadline = time.time() + timeout
-        try:
-            for raw in resp.iter_lines(decode_unicode=True):
-                if time.time() > deadline:
-                    raise LLMError(f"stream agotó el tiempo de espera (>{timeout}s)")
-                if not raw or not raw.startswith("data:"):
-                    continue
-                data = raw[5:].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data)
-                except json.JSONDecodeError:
-                    continue
-                choices = chunk.get("choices") or []
-                if choices:
-                    delta = choices[0].get("delta") or {}
-                    content += delta.get("content") or ""
-                if chunk.get("usage"):
-                    usage = chunk["usage"]
-        finally:
-            resp.close()
-        return content, usage
+        finish_reason = None
+        done = False
+        deadline = time.monotonic() + timeout
+        # En bytes: SSE es siempre UTF-8, aunque la cabecera no lo diga
+        for raw in resp.iter_lines():
+            if time.monotonic() > deadline:
+                raise LLMError(f"la generación agotó el tiempo de espera (>{timeout}s)",
+                               usage, retryable=False)
+            if not raw.startswith(b"data:"):
+                continue
+            data = raw[5:].strip()
+            if data == b"[DONE]":
+                done = True
+                break
+            try:
+                chunk = json.loads(data)
+            except ValueError:
+                continue
+            if chunk.get("error"):
+                raise LLMError(f"error del proveedor durante la generación: "
+                               f"{json.dumps(chunk['error'], ensure_ascii=False)[:400]}", usage)
+            usage = chunk.get("usage") or usage
+            for choice in (chunk.get("choices") or [])[:1]:
+                content.append((choice.get("delta") or {}).get("content") or "")
+                finish_reason = choice.get("finish_reason") or finish_reason
+        if not done and not finish_reason:
+            raise LLMError("el stream se cortó antes de terminar la respuesta", usage)
+        _check_finish_reason(finish_reason, usage)
+        return "".join(content), usage
+
+
+def _check_finish_reason(reason, usage):
+    """Una respuesta incompleta es un error, no una respuesta."""
+    if reason == "length":
+        raise LLMError("respuesta truncada por el límite de tokens (finish_reason=length)",
+                       usage, retryable=False)
+    if reason == "content_filter":
+        raise LLMError("respuesta cortada por el filtro de contenido del proveedor "
+                       "(finish_reason=content_filter)", usage, retryable=False)
+
+
+def _retry_after(resp) -> float | None:
+    """Segundos de espera que pide el proveedor (Retry-After: segundos o fecha HTTP)."""
+    value = resp.headers.get("Retry-After")
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (TypeError, ValueError):
+        return None
 
 
 def extract_json_object(text):

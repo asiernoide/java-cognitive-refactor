@@ -51,7 +51,7 @@ Copia `.env.example` a `.env` y rellena, al menos, las variables `LLM_*`. Los pa
 |---|---|
 | Directorios y umbral | `PROJECTS_DIR` (proyectos a analizar), `DATA_DIR` (datasets y logs), `WORK_DIR` (copias de trabajo, por defecto `out/`), `CC_THRESHOLD` (15) |
 | Refactorización | `REFACTOR_MODE` (`stream`/`batch`), `REFACTOR_CYCLO_PENALTY` (λ), `REFACTOR_MAX_CYCLO_DELTA_PCT`, `REFACTOR_SEED`, `REFACTOR_MAX_TOKENS`, `REFACTOR_STREAM_TIMEOUT` (deadline de una generación individual), `REFACTOR_BATCH_MAX_TOKENS`, `REFACTOR_BATCH_TIMEOUT`, `REFACTOR_BATCH_RETRIES`, `REFACTOR_STREAM_FALLBACK`, `REFACTOR_BATCH_MAX_METHODS`, `REFACTOR_BATCH_OUTPUT_BUDGET`, `REFACTOR_RUN_TESTS` |
-| LLM | `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_TEMPERATURE`, `LLM_MAX_TOKENS`, `LLM_TIMEOUT`, `LLM_STALL_TIMEOUT` (silencio máximo del stream), `LLM_REASONING_EFFORT` |
+| LLM | `LLM_BASE_URL`, `LLM_API_KEY` (opcional con un servidor local como Ollama), `LLM_MODEL`, `LLM_TEMPERATURE`, `LLM_MAX_TOKENS`, `LLM_TIMEOUT`, `LLM_STALL_TIMEOUT` (silencio máximo del stream), `LLM_REASONING_EFFORT` |
 | Interfaz | `SHOW_TERMINAL` (con `1`, abre una consola aparte con el panel de progreso del bucle) |
 
 ### Criterio de aceptación de candidatos
@@ -66,7 +66,16 @@ con `ΔCC = CC_base − CC_candidato` y `ΔCyclo = Cyclo_candidato − Cyclo_bas
 
 ### Validación de candidatos
 
-Un candidato es válido si el archivo sigue siendo parseable, el método conserva su firma, el resto de métodos del archivo sigue intacto y todos los métodos nuevos se pueden medir (uno que no se puede medir, o que ya existía en la clase, invalida el candidato); las salidas no parseables, vacías, con *fences* de Markdown o que cambian la firma se descartan. `REFACTOR_RUN_TESTS` (`never`/`auto`/`always`, **experimental**) ejecuta y cronometra la suite de pruebas del proyecto antes/después del pase cuando hay build tool y tests; el resto del pipeline solo depende del parseo.
+Cada respuesta del LLM pasa por estos filtros, en este orden. El motivo de cada descarte queda en el log.
+
+1. **Respuesta completa.** Si llega cortada por el límite de tokens o por tiempo, es un error de la llamada. En batch se divide el lote y se repite.
+2. **Salida no vacía** y con aspecto de método Java. En las peticiones de código suelto se quitan antes los *fences* de Markdown (` ``` `) que envuelvan la respuesta. En las que piden JSON (lotes y Extract Method) no: si el código los lleva dentro, no pasa el filtro siguiente. En ningún caso se corrige el código.
+3. **Parseo.** El fichero con el candidato insertado sigue siendo Java válido.
+4. **Firma y resto del fichero.** El método conserva su nombre y sus tipos, no desaparece ningún otro método y los métodos nuevos no existían ya y se pueden medir.
+5. **Límite de ciclomática** (`REFACTOR_MAX_CYCLO_DELTA_PCT`, desactivado con 0). Descarta los candidatos que la aumentan más de ese porcentaje **antes de puntuar**. No quedan en el log como candidatos: solo se anotan sus técnicas en un evento `filter`, o el método queda como `keep_original` si se descartan todos.
+6. **Score.** De los que quedan se elige el mejor, que solo se aplica si `S > 0`.
+
+Que el código compile o supere los tests del proyecto **no** se comprueba. `REFACTOR_RUN_TESTS` (`never`/`auto`/`always`, **experimental**) ejecuta y cronometra la suite de pruebas del proyecto antes/después del pase cuando hay build tool y tests; el resto del pipeline solo depende del parseo.
 
 ## Uso
 

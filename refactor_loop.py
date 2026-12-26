@@ -294,6 +294,8 @@ def file_eol(path: Path) -> str:
 
 
 def clean_code(content: str) -> str:
+    """Quita los fences de Markdown que envuelven el código. No toca el código: si viene
+    incompleto, lo rechazará el parser."""
     code = content.strip()
     if code.startswith("```"):
         code = code.split("```", 2)[1] if code.count("```") >= 2 else code[3:]
@@ -302,10 +304,7 @@ def clean_code(content: str) -> str:
     lines = code.split("\n")
     while lines and (not lines[0].strip() or lines[0].strip().lower() == "java"):
         lines.pop(0)
-    code = "\n".join(lines).strip()
-    if not code.endswith("}"):
-        code = code.rstrip() + "\n}"
-    return code
+    return "\n".join(lines).strip()
 
 
 def reindent(code: str, base_indent: str) -> list[str]:
@@ -909,10 +908,11 @@ def _batch_call(client, entries: list[dict], stats: dict) -> dict | None:
     # Deadline TOTAL generoso: la salida de extract_method puede ser enorme (p. ej.
     # ~90k tokens en un método grande). El corte por stream silencioso lo hace
     # LLM_STALL_TIMEOUT en el cliente, así que aquí podemos permitir mucho tiempo.
-    guard = min(2400, max(REFACTOR_BATCH_TIMEOUT, int(est / 30) * 3 + 300))
+    guard = max(REFACTOR_BATCH_TIMEOUT, min(2400, int(est / 30) * 3 + 300))
     where = dict(project=project, mode="batch", retry=retry, methods=len(entries),
                  start_lines=[e["start_line"] for e in entries])
-    for attempt in range(3):
+    attempts = 3
+    for attempt in range(attempts):
         try:
             data, usage = client.chat_json([
                 {"role": "system", "content": system},
@@ -924,7 +924,10 @@ def _batch_call(client, entries: list[dict], stats: dict) -> dict | None:
             stats["llm_errors"] += 1
             log_entry(LLM_CALL, **where, ok=False, reason=f"LLM error: {e}",
                       **token_usage(e.usage))
-            time.sleep(3 ** attempt)
+            if not e.retryable:  # p. ej. truncada: repetirla no sirve, partir el lote sí
+                break
+            if attempt < attempts - 1:
+                time.sleep(3 ** attempt)
     return None
 
 
@@ -1238,9 +1241,12 @@ def main():
     reset = args.fresh and not args.dry_run  # un dry-run no borra resultados
 
     client = llm_client.LLMClient()
+    if client.missing_required_key:
+        sys.exit(f"ERROR: {client.base_url} necesita una clave y LLM_API_KEY no está definida "
+                 f"en .env")
     if not client.api_key:
-        print("ERROR: LLM_API_KEY no definida en .env")
-        return
+        print(f"[AVISO] LLM_API_KEY no está definida: las peticiones a {client.base_url} van "
+              f"sin clave (correcto con un servidor local como Ollama)")
 
     print("Config:")
     print(f"  WORK_DIR={work_dir} CC_THRESHOLD={CC_THRESHOLD} "
