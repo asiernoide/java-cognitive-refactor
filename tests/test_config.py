@@ -61,6 +61,23 @@ class DocumentationTests(unittest.TestCase):
         self.assertEqual(offenders, [])
 
 
+class ImportTests(TempDirTestCase):
+    def test_importing_the_modules_reads_and_writes_nothing(self):
+        modules = [p.stem for p in ROOT.glob("*.py")] + [f"lib.{p.stem}" for p in (ROOT / "lib").glob("*.py")
+                                                         if p.stem != "__init__"]
+        code = ("import dotenv, importlib\n"
+                "def forbidden(*a, **k): raise SystemExit('se lee .env al importar')\n"
+                "dotenv.load_dotenv = forbidden\n"
+                f"for name in {modules}: importlib.import_module(name)\n")
+        # valores inválidos: si algún módulo cargase la configuración, fallaría
+        env = {**os.environ, "DATA_DIR": str(self.tmp / "data"), "REFACTOR_SEED": "x",
+               "PYTHONPATH": str(ROOT), "PYTHONIOENCODING": "utf-8"}
+        result = subprocess.run([sys.executable, "-c", code], cwd=self.tmp, env=env,
+                                capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+
 class AnyDirectoryTests(TempDirTestCase):
     """Los scripts funcionan desde cualquier directorio y todos respetan DATA_DIR."""
 

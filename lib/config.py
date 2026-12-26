@@ -89,9 +89,9 @@ class Config:
     batch_timeout: int = _setting(
         "REFACTOR_BATCH_TIMEOUT", "600", "Segundos mínimos que se conceden a un lote (crece con su "
         "tamaño)", int)
-    batch_retries: int = _setting(
-        "REFACTOR_BATCH_RETRIES", "2", "Reintentos de cada técnica que falla en un lote, con el "
-        "error exacto", int)
+    retries: int = _setting(
+        "REFACTOR_BATCH_RETRIES", "2", "Reintentos de cada técnica rechazada, con el error exacto "
+        "(en los dos modos)", int)
     stream_fallback: bool = _setting(
         "REFACTOR_STREAM_FALLBACK", "1", "Último intento individual de lo que sigue fallando tras "
         "los reintentos del lote", _flag)

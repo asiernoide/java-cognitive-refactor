@@ -16,7 +16,7 @@ La misma del bucle, en `lib/scoring.py`:
 
 Diferencias con el bucle:
 
-- Los métodos se recorren en orden de clave y el azar usa un generador propio (`--seed`, 42 por defecto), así que el resultado es reproducible.
+- El azar depende solo de la semilla (`--seed`, 42 por defecto) y del método, igual que en el bucle: el resultado es reproducible y no cambia con el orden ni con el reparto entre workers.
 - Si una pareja (método, técnica) tiene varios candidatos en el log porque el método se reprocesó, vale el último.
 - No aplica el límite opcional de ciclomática (`REFACTOR_MAX_CYCLO_DELTA_PCT`), desactivado en las ejecuciones de λ.
 

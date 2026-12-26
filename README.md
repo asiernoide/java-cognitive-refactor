@@ -63,7 +63,7 @@ Con otro proveedor cambia también `LLM_BASE_URL` y `LLM_MODEL`, y deja `LLM_REA
 | `REFACTOR_STREAM_TIMEOUT` | `1800` | Segundos máximos de una petición individual |
 | `REFACTOR_BATCH_MAX_TOKENS` | `300000` | Límite de tokens de salida de un lote |
 | `REFACTOR_BATCH_TIMEOUT` | `600` | Segundos mínimos que se conceden a un lote (crece con su tamaño) |
-| `REFACTOR_BATCH_RETRIES` | `2` | Reintentos de cada técnica que falla en un lote, con el error exacto |
+| `REFACTOR_BATCH_RETRIES` | `2` | Reintentos de cada técnica rechazada, con el error exacto (en los dos modos) |
 | `REFACTOR_STREAM_FALLBACK` | `1` | Último intento individual de lo que sigue fallando tras los reintentos del lote |
 | `REFACTOR_BATCH_MAX_METHODS` | `3` | Métodos por lote |
 | `REFACTOR_BATCH_OUTPUT_BUDGET` | `6000` | Tokens de salida estimados por lote: si se superan, el lote se divide |
@@ -89,7 +89,7 @@ De las versiones generadas para un método se elige la de mayor score, con penal
 S = ΔCC − λ·max(0, ΔCyclo)
 ```
 
-con `ΔCC = CC_base − CC_candidato` y `ΔCyclo = Cyclo_candidato − Cyclo_base`. Solo se aplica (y se commitea en la copia de trabajo) el candidato con `S > 0`; en caso contrario se mantiene el método original. Empates → menor ciclomática; después → semilla `REFACTOR_SEED`. La CC/ciclomática del candidato es siempre **total = método principal + métodos nuevos que añade**, sea cual sea la técnica, para que mover lógica a otros métodos no reduzca la CC artificialmente.
+con `ΔCC = CC_base − CC_candidato` y `ΔCyclo = Cyclo_candidato − Cyclo_base`. Solo se aplica (y se commitea en la copia de trabajo) el candidato con `S > 0`; en caso contrario se mantiene el método original. Empates → menor ciclomática; después → al azar, con un generador que depende solo de `REFACTOR_SEED` y del método. La CC/ciclomática del candidato es siempre **total = método principal + métodos nuevos que añade**, sea cual sea la técnica, para que mover lógica a otros métodos no reduzca la CC artificialmente.
 
 ### Validación de candidatos
 
@@ -148,7 +148,8 @@ Lee el dataset clasificado (`analysis/output/aggregated_method_data_metrics_labe
 - **Restos de una ejecución interrumpida:** al arrancar se deshacen los cambios sin commitear de las copias y se borran sus ficheros no rastreados (los ignorados por git, como `target/`, se conservan). No guardes ahí nada propio sin commitear.
 - **`--dry-run`:** llama al LLM y mide los candidatos, pero no deja cambios ni commits. Sus entradas del log llevan `dry_run: true` y no cuentan al reanudar, en los resúmenes ni en el dataset de entrenamiento. Con `--fresh` no borra nada.
 
-- **Modo batch:** `REFACTOR_MODE=batch` agrupa varios métodos en una sola llamada LLM (JSON); el lote se trocea por `REFACTOR_BATCH_MAX_METHODS` y `REFACTOR_BATCH_OUTPUT_BUDGET` para no truncar la respuesta. Cada pareja método–técnica que falla (no parsea, JSON inválido, ausente) se reintenta en rondas dirigidas (`REFACTOR_BATCH_RETRIES`) reenviando el error exacto al modelo, aunque la otra técnica del método haya funcionado. Si aun así falla, se reintenta individualmente en modo stream (`REFACTOR_STREAM_FALLBACK`). Los métodos que acaban sin ningún candidato se registran como `llm_error` y **se reintentan al reanudar** (junto con `not_found`, `no_valid_candidate` y `apply_failed`).
+- **Modos:** `REFACTOR_MODE` solo cambia cómo se pregunta al LLM. Con `batch`, varios métodos van en una petición y la respuesta es un JSON; el lote se divide según `REFACTOR_BATCH_MAX_METHODS` y `REFACTOR_BATCH_OUTPUT_BUDGET` para que la respuesta no se trunque. Con `stream` hay una petición por método y técnica.
+- **Reintentos:** iguales en los dos modos. Cada técnica rechazada (no parsea, cambia la firma, falta en la respuesta…) se repite con su error exacto hasta `REFACTOR_BATCH_RETRIES` veces. Si un lote se queda sin respuesta utilizable, se repite por mitades. En batch, lo que siga fallando tiene un último intento individual (`REFACTOR_STREAM_FALLBACK`). Los métodos que acaban sin candidato (`no_valid_candidate` o `llm_error`) se vuelven a intentar al reanudar.
 - **Ejecución paralela:** `run_parallel.py` reparte los proyectos entre N workers, de forma que tengan un número parecido de métodos con técnica, y fusiona después los logs parciales. Un proyecto no se divide entre workers, así que el más grande marca la duración mínima. `--projects a,b` limita la ejecución a esos proyectos. Cada worker tiene su propio log, pero **todos comparten el directorio de copias** (`WORK_DIR`, o `WORK_DIR/<run-id>` con `--run-id`): no se pisan porque cada proyecto lo procesa un solo worker. Las opciones de aislamiento son las mismas que en `refactor_loop.py`:
 
 ```bash
@@ -326,8 +327,15 @@ java-cognitive-refactor/
 ├── validate_refactors.py    # Validación funcional: compilación, tests y cobertura
 ├── export_examples.py       # Ejemplos antes/después en Markdown o LaTeX
 ├── compare_labelers.py      # P, R y F1 de los recomendadores frente al etiquetado original
-├── lib/                     # config.py · ast_analyzer.py · llm_client.py · workspace.py · progress_monitor.py
-│                            # candidates.py · refactor_log.py · scoring.py · lambda_rescoring.py
+├── lib/
+│   ├── config.py · techniques.py                # configuración y técnicas
+│   ├── ast_analyzer.py · java_source.py         # analizador y edición de ficheros Java
+│   ├── llm_client.py · prompts.py · generation.py  # peticiones al LLM, individuales o en lotes
+│   ├── candidates.py · scoring.py · workspace.py   # medir y elegir candidatos, copias en out/
+│   ├── run_log.py · refactor_log.py             # escribir y leer el log
+│   ├── progress.py · progress_monitor.py        # progreso en consola
+│   ├── build_tool.py · coverage.py              # validación funcional
+│   └── lambda_rescoring.py · failure_analysis.py · label_metrics.py   # análisis de resultados
 ├── ast-analyzer/            # Analizador Java (Maven + JavaParser) → .jar
 ├── data/                    # Scripts de agregación/dataset y salidas (CSV, logs)
 ├── analysis/                # (no versionado) dataset clasificado (output/) y análisis locales

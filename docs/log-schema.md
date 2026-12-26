@@ -21,7 +21,7 @@ Desde el esquema **v2** cada entrada declara qué es (`event`) y con qué versi�
 
 Primera línea que escribe cada ejecución (también cada worker de `run_parallel.py`). Guarda lo necesario para saber cómo se generó el log:
 
-`run_id`, `cyclo_penalty` (λ), `max_cyclo_delta_pct`, `cc_threshold`, `seed`, `mode` (`stream`/`batch`), `model`, `temperature`, `reasoning_effort`, `max_tokens`, `batch_max_tokens`, `batch_max_methods` y `batch_retries` (solo en batch), `stream_fallback`, `projects`, `limit`, `dry_run`, `git_commit` y `git_dirty` (commit del bucle y si tenía cambios sin commitear).
+`run_id`, `cyclo_penalty` (λ), `max_cyclo_delta_pct`, `cc_threshold`, `seed`, `mode` (`stream`/`batch`), `model`, `temperature`, `reasoning_effort`, `max_tokens`, `retries` (reintentos de cada técnica), `batch_max_tokens`, `batch_max_methods` y `stream_fallback` (solo en batch), `projects`, `limit`, `dry_run`, `git_commit` y `git_dirty` (commit del bucle y si tenía cambios sin commitear).
 
 Al reanudar, el bucle compara su configuración con la última cabecera del log. Si cambia λ, `max_cyclo_delta_pct`, la semilla, el modo, el modelo, la temperatura o `reasoning_effort`, se detiene (salvo con `--force-resume`). Si solo cambia el commit, avisa. Las cabeceras de un `--dry-run` no cuentan.
 
@@ -32,8 +32,9 @@ Al reanudar, el bucle compara su configuración con la última cabecera del log.
 | `mode` | `stream` (una técnica de un método) o `batch` (un lote de métodos) |
 | `ok` | `true` si hubo respuesta; `false` con `reason` si la llamada falló |
 | `prompt_tokens`, `completion_tokens`, `tokens` | Tokens de entrada, de salida y totales que informa el proveedor. `null` si no los informa o si la llamada falló antes de tener respuesta. Una respuesta inservible (p. ej. sin JSON válido) lleva `ok: false` y sus tokens |
+| `retry` | `true` si es un reintento con el error del intento anterior |
 | `technique` | Solo en `stream` |
-| `retry`, `methods`, `start_lines` | Solo en `batch`: si es un reintento dirigido, nº de métodos del lote y sus líneas |
+| `methods`, `start_lines` | Solo en `batch`: nº de métodos del lote y sus líneas |
 
 Cada petición deja una entrada: la inicial de un lote, sus reintentos y las individuales. Por eso el coste de una ejecución se calcula sumando los `llm_call`, y **solo** los `llm_call`:
 
@@ -53,7 +54,7 @@ Si la fila «Llamadas correctas sin datos de tokens» no es 0, el proveedor no i
 
 ### `candidate`: un candidato para una pareja método–técnica
 
-Un candidato es una propuesta del LLM para un método con una técnica. `origin` dice qué petición lo generó: `stream` (individual), `batch` (la inicial del lote), `batch_retry` (reintento con el error) o `stream_fallback` (último intento individual tras un lote). Una pareja se reintentó si tiene algún candidato `batch_retry` o `stream_fallback`.
+Un candidato es una propuesta del LLM para un método con una técnica. `origin` dice qué petición lo generó: la primera (`stream` o `batch`), un reintento con el error (`stream_retry` o `batch_retry`) o el último intento individual tras un lote (`stream_fallback`).
 
 Un candidato puede ser:
 
@@ -77,9 +78,9 @@ Una por método y pase. `status` es el resultado y es lo único que lee la reanu
 | `kept_dry_run` | Se habría aplicado, pero era un `--dry-run` | Sí |
 | `no_technique` | El método no tiene técnica recomendada | No |
 | `no_file` | El fichero no existe en la copia de trabajo | No |
-| `no_valid_candidate` | Ninguna técnica dio un candidato válido | Sí |
+| `no_valid_candidate` | El LLM respondió, pero ninguna técnica dio un candidato válido tras los reintentos | Sí |
 | `apply_failed` | El mejor candidato no se pudo volver a aplicar | Sí |
-| `llm_error` | Ninguna técnica dio un candidato válido tras los reintentos de lote y el fallback individual | Sí |
+| `llm_error` | El LLM no dio ninguna respuesta utilizable para el método (error HTTP, respuesta truncada o sin el JSON pedido) | Sí |
 | `not_found` | El método no se localiza en el original o en la copia | Sí |
 
 Con `kept`, la decisión resume el candidato aplicado con campos propios, **no** con los `candidate_*` del candidato: `technique`, `decision` (`kept+commit` o `kept(dry-run)`), `base_cc`, `base_cyclo`, `chosen_cc`, `chosen_cyclo`, `chosen_loc`, `chosen_invocations` y `score`. Con `keep_original` y `apply_failed` lleva `best_technique` y `score` del mejor candidato. Las decisiones no llevan `valid`.
@@ -128,5 +129,6 @@ Diferencias que afectan a los recuentos de un log v1:
 - Un `--dry-run` se registraba con `status: "kept"` y `decision: "kept(dry-run)"`. Al leer el log se reconoce por `decision` y se ignora.
 - Los candidatos no válidos no llevan `start_line`, y en modo stream un error del LLM se registra como candidato no válido.
 - Solo se registran las llamadas iniciales de cada lote, no los reintentos ni las llamadas del modo stream, así que los tokens se quedan cortos. Además, en batch cada candidato repite en `tokens` el total de su lote: **no se pueden sumar**.
-- En batch, si a un método le fallaba solo una de sus técnicas, esa técnica no se reintentaba.
+- En batch, si a un método le fallaba solo una de sus técnicas, esa técnica no se reintentaba. En stream no se reintentaba ninguna.
+- En batch, un método sin candidatos quedaba siempre como `llm_error`, aunque el LLM hubiera respondido. En stream, siempre como `no_valid_candidate`.
 - En batch, los métodos `not_found` y `no_file` se registran con `valid: true`.
