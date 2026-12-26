@@ -440,8 +440,11 @@ def locate_in_copy(full_path: Path, target: tuple[str, str]) -> dict | None:
     Las líneas medidas al preparar el método pueden haber quedado viejas: otro método
     del mismo fichero puede haberse refactorizado entre medias.
     """
-    methods = ast.analyze_all_methods(str(full_path))
-    return cand.find_method(methods, target) if methods else None
+    try:
+        return cand.find_method(ast.analyze_all_methods(str(full_path)), target)
+    except ast.AnalyzerError as e:
+        print(f"  [WARN] {full_path}: {e}", file=sys.stderr)
+        return None
 
 
 def evaluate_candidate(work_path: Path, rel_file: str, base: dict,
@@ -473,11 +476,11 @@ def evaluate_candidate(work_path: Path, rel_file: str, base: dict,
         return reject("no se pudo insertar el candidato en el fichero")
     try:
         after = ast.analyze_all_methods(str(full_path))
+    except ast.AnalyzerError as e:
+        return reject(f"no parsea: {e}")
     finally:
         workspace.git_restore(work_path, rel_file)  # deshacer el cambio
 
-    if after is None:
-        return reject(f"no parsea: {ast.last_error}" if ast.last_error else "no parsea")
     try:
         measured = cand.measure(before, after, target, declared_helpers=len(new_methods or []))
     except cand.InvalidCandidate as e:
@@ -1240,6 +1243,10 @@ def main():
     own_projects = set(args.project.split(",")) if args.project else None
     reset = args.fresh and not args.dry_run  # un dry-run no borra resultados
 
+    try:
+        ast.check_requirements()
+    except ast.AnalyzerError as e:
+        sys.exit(f"ERROR: {e}")
     client = llm_client.LLMClient()
     if client.missing_required_key:
         sys.exit(f"ERROR: {client.base_url} necesita una clave y LLM_API_KEY no está definida "

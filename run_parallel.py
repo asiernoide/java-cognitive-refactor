@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from lib import progress_monitor, refactor_log  # noqa: E402
+from lib import ast_analyzer, progress_monitor, refactor_log  # noqa: E402
 
 load_dotenv()
 
@@ -108,6 +108,11 @@ def main():
     args = parser.parse_args()
     main_log = refactor_log.log_path(DATA, args.run_id) if args.run_id else MAIN_LOG
     selected = set(args.projects.split(",")) if args.projects else None
+
+    try:
+        ast_analyzer.check_requirements()  # antes de borrar nada con --fresh
+    except ast_analyzer.AnalyzerError as e:
+        sys.exit(f"ERROR: {e}")
 
     merged = merge_worker_logs(main_log)
     if not args.dry_run and not args.force_resume:

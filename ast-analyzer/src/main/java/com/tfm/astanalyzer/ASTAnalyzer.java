@@ -61,7 +61,7 @@ import java.util.stream.Stream;
  *
  * Salida (stdout):
  *   JSON con métricas estructurales del método encontrado (modos 1 y 2) o
- *   JSON array de métodos complejos (modo scan).
+ *   JSON con los métodos complejos y los archivos con error (modo scan).
  */
 public class ASTAnalyzer {
 
@@ -127,8 +127,10 @@ public class ASTAnalyzer {
     // -------------------------------------------------------------------------
 
     /**
-     * Recorre un proyecto, analiza todos sus métodos y devuelve (por stdout) un
-     * JSON array con los que superan el umbral de complejidad cognitiva.
+     * Recorre un proyecto, analiza todos sus métodos y devuelve (por stdout) un JSON
+     * con los que superan el umbral de complejidad cognitiva (`methods`), cuántos
+     * archivos se han leído (`files`) y cuáles no se han podido analizar (`errors`,
+     * con `file` y `message`): sus métodos faltan en el resultado.
      * Reemplaza la detección que antes hacía SonarQube (regla S3776).
      *
      * Las raíces de fuentes se detectan automáticamente por módulo (ver
@@ -145,6 +147,7 @@ public class ASTAnalyzer {
 
         Gson gson = new Gson();
         List<JsonObject> results = new ArrayList<>();
+        List<JsonObject> errors = new ArrayList<>();
         Set<Path> files = new LinkedHashSet<>();
 
         for (Path sourceRoot : detectSourceRoots(root)) {
@@ -155,15 +158,27 @@ public class ASTAnalyzer {
                         .filter(p -> !isTestSource(sourceRoot, p))
                         .forEach(files::add);
             } catch (IOException e) {
-                System.err.println("[WARN] Error al recorrer " + sourceRoot + ": " + e.getMessage());
+                errors.add(scanError(root, sourceRoot, e));
             }
         }
 
         for (Path file : files) {
-            scanFile(root, file, threshold, gson, results);
+            scanFile(root, file, threshold, gson, results, errors);
         }
 
-        System.out.println(gson.toJson(results));
+        JsonObject output = new JsonObject();
+        output.addProperty("files", files.size());
+        output.add("methods", gson.toJsonTree(results));
+        output.add("errors", gson.toJsonTree(errors));
+        System.out.println(gson.toJson(output));
+    }
+
+    private static JsonObject scanError(Path root, Path path, Throwable cause) {
+        String message = cause.getMessage() == null ? cause.toString() : cause.getMessage();
+        JsonObject error = new JsonObject();
+        error.addProperty("file", root.relativize(path).toString().replace('\\', '/'));
+        error.addProperty("message", message.lines().findFirst().orElse("").strip());
+        return error;
     }
 
     /**
@@ -235,7 +250,8 @@ public class ASTAnalyzer {
         return rel.getNameCount() > 1 && rel.getName(0).toString().equals("test");
     }
 
-    private static void scanFile(Path root, Path file, int threshold, Gson gson, List<JsonObject> results) {
+    private static void scanFile(Path root, Path file, int threshold, Gson gson,
+                                 List<JsonObject> results, List<JsonObject> errors) {
         try {
             CompilationUnit cu = StaticJavaParser.parse(file.toFile());
             for (CallableDeclaration<?> c : collectCallables(cu)) {
@@ -253,8 +269,8 @@ public class ASTAnalyzer {
                     results.add(obj);
                 }
             }
-        } catch (Exception e) {
-            System.err.println("[WARN] No se pudo analizar " + file + ": " + e.getMessage());
+        } catch (Exception | StackOverflowError e) { // el parser desborda la pila con expresiones enormes
+            errors.add(scanError(root, file, e));
         }
     }
 

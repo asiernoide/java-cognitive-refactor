@@ -87,6 +87,8 @@ python main.py
 
 Escanea cada proyecto de `projects/` (una subcarpeta por proyecto) y genera `data/final_methods_dataset_<proyecto>.csv` con los métodos de `cognitive_complexity > CC_THRESHOLD` y sus métricas.
 
+Para cada proyecto indica cuántos ficheros ha analizado y cuántos han dado error. Los métodos de un fichero con error **faltan en el dataset**: la lista completa, con el motivo, queda en `data/scan_errors.csv`. Si algún proyecto no se puede escanear, el script continúa con los demás y termina con código 1.
+
 ### 2. Consolidar los CSV en un dataset agregado
 
 ```bash
@@ -184,6 +186,7 @@ Comparar así los λ mezcla el efecto de λ con la variabilidad del LLM. Para ai
 
 ```bash
 # Escaneo de un proyecto: métodos con cognitive_complexity > umbral (15 por defecto)
+# y ficheros que no se han podido analizar: {"files": N, "methods": [...], "errors": [...]}
 java -jar ast-analyzer/ast-analyzer.jar scan <raiz_proyecto> [umbral]
 
 # Por línea (usado para localizar el método original del dataset)

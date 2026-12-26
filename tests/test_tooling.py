@@ -88,6 +88,7 @@ class LauncherTests(TempDirTestCase):
 
     def launch(self, *args) -> list[list[str]]:
         with mock.patch.object(sys, "argv", ["run_parallel.py", *args]), \
+                mock.patch.object(parallel.ast_analyzer, "check_requirements"), \
                 mock.patch.object(parallel, "launch_worker") as launch, captured_output():
             launch.return_value.returncode = 0
             parallel.main()
