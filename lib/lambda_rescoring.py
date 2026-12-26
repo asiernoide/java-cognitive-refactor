@@ -146,6 +146,7 @@ def _compare(accepted: dict[Key, dict], seen: dict[Key, str | None], keys: list[
 def evaluate(entries: list[dict], dataset: pd.DataFrame, lambdas, cc_threshold: int = 15,
              seed: int = 42, observed: dict[float, list[dict]] | None = None) -> list[dict]:
     """Métricas de cada λ sobre las bases fijas (una entrada por λ, en orden)."""
+    entries = refactor_log.without_dry_runs(entries)
     methods = method_candidates(entries)
     cc = dict(zip(dataset["key"], dataset["cognitive_complexity"].astype(int)))
     eligible = set(dataset.loc[dataset["eligible"], "key"])
@@ -190,7 +191,8 @@ def evaluate(entries: list[dict], dataset: pd.DataFrame, lambdas, cc_threshold: 
         for t in techniques:
             r[f"accepted_{t}"] = sum(1 for c in accepted.values() if c["technique"] == t)
         if penalty in observed:
-            r.update(_compare(accepted, observed_decisions(observed[penalty]), sorted(eligible)))
+            r.update(_compare(accepted, observed_decisions(
+                refactor_log.without_dry_runs(observed[penalty])), sorted(eligible)))
         results.append(r)
     return results
 

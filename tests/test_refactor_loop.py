@@ -23,7 +23,7 @@ import pandas as pd
 import refactor_loop as rl
 from lib import lambda_rescoring, refactor_log
 from tests.support import (FIXTURES, JAR, FakeLLMServer, Reply, TempDirTestCase,
-                           captured_output, commit_subjects, is_clean, known_bug, line_of,
+                           captured_output, commit_subjects, git, is_clean, known_bug, line_of,
                            requires_git, requires_java, rmtree)
 
 REL_FILE = "src/main/java/com/example/Catalog.java"
@@ -241,6 +241,7 @@ class LoopHarness:
     def run(self, *cli_args, mode="stream", cyclo_penalty=1.0):
         pd.DataFrame(self.rows).to_csv(self.dataset, index=False)
         config = {
+            "DATA_DIR": self.root,
             "PROJECTS_DIR": str(self.projects), "WORK_DIR": str(self.work),
             "CLASSIFIED_DATASET": self.dataset, "LOG_PATH": self.log,
             "REFACTOR_MODE": mode, "CYCLO_PENALTY": float(cyclo_penalty),
@@ -248,7 +249,7 @@ class LoopHarness:
             "REFACTOR_BATCH_RETRIES": 2, "REFACTOR_STREAM_FALLBACK": True,
             "REFACTOR_BATCH_MAX_METHODS": 3, "REFACTOR_BATCH_OUTPUT_BUDGET": 10 ** 6,
         }
-        argv = ["refactor_loop.py", "--log", str(self.log), "--quiet", *cli_args]
+        argv = ["refactor_loop.py", "--quiet", *cli_args]
         with contextlib.ExitStack() as stack:
             for name, value in config.items():
                 stack.enter_context(mock.patch.object(rl, name, value))
@@ -270,10 +271,11 @@ class LoopHarness:
     def work_text(self) -> str:
         return (self.work_repo / REL_FILE).read_text(encoding="utf-8")
 
-    def entries(self) -> list[dict]:
-        if not self.log.exists():
+    def entries(self, log=None) -> list[dict]:
+        log = log or self.log
+        if not log.exists():
             return []
-        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()
                 if line.strip()]
 
     def events(self, event) -> list[dict]:
@@ -625,21 +627,107 @@ class RobustnessTests(HarnessMixin, TempDirTestCase):
 
 @requires_java
 @requires_git
+class RunIsolationTests(HarnessMixin, TempDirTestCase):
+    """Cada experimento parte del mismo código y no se mezcla con los demás (#3, #4)."""
+
+    @staticmethod
+    def rewrite(call):
+        return {"trimAll": TRIM_WITH_STREAMS, "countNonEmpty": REAL_EXTRACT}[call.method]
+
+    LABELS = {"trimAll": [MAP], "countNonEmpty": [EXTRACT]}
+
+    def bases(self, run, log=None):
+        return {e["start_line"]: e["base_cc"] for e in run.entries(log)
+                if e.get("event") == "decision" and "base_cc" in e}
+
+    def branches(self, repo):
+        return git(repo, "branch", "--list", "previa/*", "--format=%(refname:short)").split()
+
+    def test_two_fresh_runs_with_different_penalties_share_the_base_code(self):
+        run = self.harness(self.rewrite, self.LABELS).run(cyclo_penalty=0)
+        first = self.bases(run)
+        self.assertEqual(len(run.refactor_commits()), 2)
+
+        run.run("--fresh", cyclo_penalty=5)
+        self.assertEqual(self.bases(run), first)
+        # con λ = 5 la extracción ya no compensa: solo queda el refactor de trimAll
+        self.assertEqual(len(run.refactor_commits()), 1)
+        self.assertEqual({e["cyclo_penalty"] for e in run.events("run_config")}, {5.0})
+
+        # los refactors de la primera ejecución siguen en una rama
+        previous, = self.branches(run.work_repo)
+        subjects = git(run.work_repo, "log", "--format=%s", previous).splitlines()
+        self.assertEqual(sum(s.startswith("refactor: ") for s in subjects), 2)
+
+        run.run("--fresh", cyclo_penalty=5)
+        self.assertIn(previous, self.branches(run.work_repo))
+
+    def test_resuming_with_another_configuration_is_rejected(self):
+        run = self.harness(self.rewrite, self.LABELS).run(cyclo_penalty=0)
+        before = run.entries()
+        with self.assertRaises(SystemExit) as error:
+            run.run(cyclo_penalty=1)
+        self.assertIn("λ: 0.0 en el log, 1.0 ahora", str(error.exception))
+        self.assertEqual(run.entries(), before)
+        self.assertEqual(run.llm.calls, [])
+
+        run.run("--force-resume", cyclo_penalty=1)   # a petición expresa
+        run.run(cyclo_penalty=1)                     # y desde ahí, la última configuración
+        self.assertEqual(len(run.refactor_commits()), 2)
+
+    def test_a_log_without_header_only_gives_a_warning(self):
+        run = self.harness(self.rewrite, {"trimAll": [MAP]})
+        line = next(iter(run.lines))
+        run.log.write_text(json.dumps({"project": PROJECT, "file": REL_FILE, "start_line": line,
+                                       "status": "keep_original"}) + "\n", encoding="utf-8")
+        run.run()
+        self.assertIn("no guarda con qué configuración", run.output.getvalue())
+        self.assertEqual(run.llm.calls, [])
+
+    def test_run_ids_have_their_own_log_and_copies(self):
+        run = self.harness(self.rewrite, self.LABELS)
+        for run_id, penalty in (("lambda_0", 0), ("lambda_5", 5)):
+            run.run("--run-id", run_id, cyclo_penalty=penalty)
+        logs = {i: run.root / f"refactor_log_{i}.jsonl" for i in ("lambda_0", "lambda_5")}
+        self.assertEqual(self.bases(run, logs["lambda_0"]), self.bases(run, logs["lambda_5"]))
+        commits = {i: sum(s.startswith("refactor: ") for s in commit_subjects(run.work / i / PROJECT))
+                   for i in logs}
+        self.assertEqual(commits, {"lambda_0": 2, "lambda_5": 1})
+        self.assertFalse(run.log.exists())
+        self.assertFalse(run.work_repo.exists())
+
+    def test_fresh_on_one_project_keeps_the_results_of_the_others(self):
+        run = self.harness(self.rewrite, {"trimAll": [MAP]}).run()
+        with run.log.open("a", encoding="utf-8") as log:
+            log.write(json.dumps({"event": "decision", "schema_version": 2, "project": "other",
+                                  "file": "B.java", "start_line": 1, "status": "kept"}) + "\n")
+        run.run("--fresh", "--project", PROJECT)
+        self.assertEqual([e["project"] for e in run.events("decision")], ["other", PROJECT])
+        # con otro λ quedarían mezcladas dos configuraciones en el mismo log
+        with self.assertRaises(SystemExit):
+            run.run("--fresh", "--project", PROJECT, cyclo_penalty=3)
+        self.assertEqual(len(run.events("decision")), 2)
+
+    def test_a_dry_run_does_not_block_a_later_real_run(self):
+        run = self.harness(self.rewrite, self.LABELS).run("--dry-run")
+        self.assertEqual(run.status("trimAll"), "kept_dry_run")
+        self.assertTrue(all(e["dry_run"] for e in run.entries()))
+        run.run(cyclo_penalty=2)   # ni bloquea la reanudación ni fija la configuración
+        self.assertEqual(run.llm.methods_requested(), set(self.LABELS))
+        self.assertEqual(run.status("trimAll"), ACCEPTED)
+
+    def test_a_fresh_dry_run_does_not_delete_results(self):
+        run = self.harness(self.rewrite, {"trimAll": [MAP]}).run()
+        before = run.entries()
+        run.run("--fresh", "--dry-run")
+        self.assertEqual(run.entries()[:len(before)], before)
+        self.assertEqual(len(run.refactor_commits()), 1)
+
+
+@requires_java
+@requires_git
 class KnownBugTests(HarnessMixin, TempDirTestCase):
     """Comportamiento esperado que hoy falla; cada test enlaza su issue."""
-
-    @known_bug(3)
-    def test_a_fresh_run_starts_from_the_original_code(self):
-        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]}).run()
-        run.run("--fresh")
-        bases = [e["base_cc"] for e in run.method_entries("trimAll") if "base_cc" in e]
-        self.assertEqual(bases[-1], 1)
-
-    @known_bug(4)
-    def test_a_dry_run_does_not_block_a_later_real_run(self):
-        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]}).run("--dry-run")
-        run.run()
-        self.assertEqual(len(run.refactor_commits()), 1)
 
     @known_bug(12)
     def test_truncated_output_is_not_repaired(self):

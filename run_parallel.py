@@ -5,8 +5,11 @@ fusiona los logs parciales en el principal. Cada proyecto lo procesa un solo
 worker (sin conflictos git) y cada worker usa un OPENCODE_SESSION_ID distinto.
 Con SHOW_TERMINAL=1 abre una consola aparte con el panel de progreso.
 
+Con --run-id la ejecución usa su propio log y sus propias copias de trabajo. Sin él,
+todos los workers trabajan en WORK_DIR, cada uno en las copias de sus proyectos.
+
 Uso:
-    python run_parallel.py -n 4 [--fresh] [--dry-run --limit N] [--resume F]
+    python run_parallel.py -n 4 [--run-id ID] [--fresh] [--dry-run --limit N] [--resume F]
 """
 
 import argparse
@@ -21,7 +24,7 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from lib import progress_monitor  # noqa: E402
+from lib import progress_monitor, refactor_log  # noqa: E402
 
 load_dotenv()
 
@@ -35,8 +38,7 @@ def resolve_dir(env_name: str, default: str) -> Path:
 
 DATA = resolve_dir("DATA_DIR", "data")
 PROJECTS = resolve_dir("PROJECTS_DIR", "projects")
-MAIN_LOG = DATA / "refactor_log.jsonl"
-WORKER_LOG_PATTERN = "refactor_log_w*.jsonl"
+MAIN_LOG = refactor_log.log_path(DATA)
 
 
 def project_groups(workers: int) -> list[list[str]]:
@@ -47,9 +49,10 @@ def project_groups(workers: int) -> list[list[str]]:
     return [g for g in groups if g]
 
 
-def merge_worker_logs() -> int:
+def merge_worker_logs(main_log: Path | None = None) -> int:
     """Fusiona los logs de worker en el principal y los borra; devuelve nº de entradas."""
-    worker_logs = sorted(DATA.glob(WORKER_LOG_PATTERN))
+    main_log = main_log or MAIN_LOG
+    worker_logs = refactor_log.worker_logs(main_log)
     if not worker_logs:
         return 0
     entries = []
@@ -61,7 +64,7 @@ def merge_worker_logs() -> int:
                 except json.JSONDecodeError:
                     continue
     entries.sort(key=lambda e: e.get("timestamp", ""))
-    with MAIN_LOG.open("a", encoding="utf-8") as f:
+    with main_log.open("a", encoding="utf-8") as f:
         for e in entries:
             f.write(json.dumps(e, ensure_ascii=False) + "\n")
     for wl in worker_logs:
@@ -69,34 +72,55 @@ def merge_worker_logs() -> int:
     return len(entries)
 
 
+def launch_worker(cmd: list[str], env: dict[str, str]) -> subprocess.Popen:
+    return subprocess.Popen(cmd, cwd=str(ROOT), env=env)
+
+
+def check_config(args, log: Path, selected: set[str] | None) -> None:
+    """Se detiene si el log se generó con otra configuración, antes de tocar nada."""
+    import refactor_loop  # aquí para que importar este módulo no cargue el bucle
+
+    settings = argparse.Namespace(run_id=args.run_id, project=args.projects,
+                                  limit=args.limit, dry_run=args.dry_run)
+    config = refactor_loop.run_config(refactor_loop.llm_client.LLMClient(), settings)
+    conflict = refactor_loop.check_resume_config(log, config, selected, args.fresh)
+    if conflict:
+        sys.exit(f"ERROR: {conflict}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Lanzador paralelo del bucle de refactorización")
     parser.add_argument("-n", "--workers", type=int, default=2, help="Número de workers (default 2)")
+    parser.add_argument("--run-id", type=refactor_log.check_run_id,
+                        help="Nombre de la ejecución: log y copias de trabajo propios")
     parser.add_argument("--fresh", action="store_true",
-                        help="Borra el log principal antes de empezar (ignora reanudación)")
-    parser.add_argument("--dry-run", action="store_true", help="No deja cambios ni commits")
+                        help="Empieza de cero: borra el log y vuelve a crear las copias desde "
+                        "projects/ (con --projects, solo las de esos proyectos)")
+    parser.add_argument("--force-resume", action="store_true",
+                        help="Reanuda aunque el log se generara con otra configuración")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="No deja cambios ni commits, ni cuenta al reanudar")
     parser.add_argument("--limit", type=int, default=None,
                         help="Máximo de métodos por worker (pruebas)")
     parser.add_argument("--projects", help="Solo estos proyectos (comma-separated)")
-    parser.add_argument("--resume", default=str(MAIN_LOG),
-                        help="Fichero con los métodos ya hechos (reanudación)")
+    parser.add_argument("--resume",
+                        help="Fichero con los métodos ya hechos (def: el log de la ejecución)")
     args = parser.parse_args()
+    main_log = refactor_log.log_path(DATA, args.run_id) if args.run_id else MAIN_LOG
+    selected = set(args.projects.split(",")) if args.projects else None
 
-    if args.fresh:
-        if MAIN_LOG.exists():
-            MAIN_LOG.unlink()
-        for wl in DATA.glob(WORKER_LOG_PATTERN):
-            wl.unlink()
-        print("[fresh] logs (principal y de worker) reiniciados")
-
-    merged = merge_worker_logs()
-    if merged:
+    merged = merge_worker_logs(main_log)
+    if not args.dry_run and not args.force_resume:
+        check_config(args, Path(args.resume) if args.resume else main_log, selected)
+    if args.fresh and not args.dry_run:
+        refactor_log.forget(main_log, selected)
+        print("[fresh] log reiniciado")
+    elif merged:
         print(f"[resume] fusionadas {merged} entradas de logs de worker anteriores")
 
     groups = project_groups(max(1, args.workers))
-    if args.projects:
-        sel = set(args.projects.split(","))
-        groups = [[p for p in g if p in sel] for g in groups]
+    if selected:
+        groups = [[p for p in g if p in selected] for g in groups]
         groups = [g for g in groups if g]
     if not groups:
         print("No hay proyectos que procesar.")
@@ -107,16 +131,20 @@ def main():
         print(f"  worker {i}: {', '.join(g)}")
 
     # Panel de progreso en una consola aparte (si SHOW_TERMINAL=1)
-    progress_monitor.maybe_launch_terminal(DATA, MAIN_LOG)
+    progress_monitor.maybe_launch_terminal(DATA, main_log)
 
     procs = []
     for idx, group in enumerate(groups):
-        worker_log = DATA / f"refactor_log_w{idx}.jsonl"
+        worker_log = refactor_log.worker_log_path(main_log, idx)
         cmd = [sys.executable, str(ROOT / "refactor_loop.py"),
                "--project", ",".join(group),
                "--log", str(worker_log),
-               "--resume", args.resume,
+               "--resume", args.resume or str(main_log),
                "--quiet"]
+        if args.run_id:
+            cmd.extend(["--run-id", args.run_id])
+        if args.force_resume:
+            cmd.append("--force-resume")
         if args.fresh:
             cmd.append("--fresh")
         if args.dry_run:
@@ -126,7 +154,7 @@ def main():
         env = os.environ.copy()
         env["OPENCODE_SESSION_ID"] = str(uuid.uuid4())
         print(f"  lanzando worker {idx}: {' '.join(cmd)}")
-        procs.append((idx, subprocess.Popen(cmd, cwd=str(ROOT), env=env)))
+        procs.append((idx, launch_worker(cmd, env)))
 
     codes = {}
     for idx, p in procs:
@@ -134,11 +162,11 @@ def main():
         codes[idx] = p.returncode
         print(f"  worker {idx} terminado (exit={p.returncode})")
 
-    n = merge_worker_logs()
+    n = merge_worker_logs(main_log)
     bad = [idx for idx, c in codes.items() if c != 0]
     print("--- Fin paralelo ---")
     print(f"workers con error: {bad if bad else 'ninguno'} | entradas fusionadas: {n}")
-    print(f"log principal: {MAIN_LOG}")
+    print(f"log principal: {main_log}")
 
 
 if __name__ == "__main__":

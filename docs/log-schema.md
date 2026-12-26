@@ -1,6 +1,6 @@
 # Esquema del log del bucle de refactorización
 
-`refactor_loop.py` escribe un fichero JSON Lines (`data/refactor_log.jsonl` o el de `--log`): una línea por **evento**. El log sirve para tres cosas: reanudar una ejecución, construir el dataset de entrenamiento (`data/build_refactor_dataset.py`) y calcular las cifras de la evaluación.
+`refactor_loop.py` escribe un fichero JSON Lines (`data/refactor_log.jsonl`, `data/refactor_log_<run-id>.jsonl` con `--run-id`, o el de `--log`): una línea por **evento**. El log sirve para tres cosas: reanudar una ejecución, construir el dataset de entrenamiento (`data/build_refactor_dataset.py`) y calcular las cifras de la evaluación.
 
 Desde el esquema **v2** cada entrada declara qué es (`event`) y con qué versión se escribió (`schema_version`), de modo que un candidato y una decisión no se pueden confundir al contar.
 
@@ -13,6 +13,7 @@ Desde el esquema **v2** cada entrada declara qué es (`event`) y con qué versi�
 | `timestamp` | str | `AAAA-MM-DDTHH:MM:SS`, hora local |
 | `project`, `file`, `start_line` | str, str, int | Identidad del método: proyecto, fichero relativo y línea de inicio **en el proyecto original** (no cambia aunque el método se edite) |
 | `signature` | str | Firma del método (`nombre(tipos)`) |
+| `dry_run` | bool | `true` en todas las entradas de un `--dry-run`; no aparece en las demás |
 
 ## Eventos
 
@@ -20,7 +21,9 @@ Desde el esquema **v2** cada entrada declara qué es (`event`) y con qué versi�
 
 Primera línea que escribe cada ejecución (también cada worker de `run_parallel.py`). Guarda lo necesario para saber cómo se generó el log:
 
-`cyclo_penalty` (λ), `max_cyclo_delta_pct`, `cc_threshold`, `seed`, `mode` (`stream`/`batch`), `model`, `temperature`, `reasoning_effort`, `max_tokens`, `batch_max_methods` y `batch_retries` (solo en batch), `stream_fallback`, `projects`, `limit`, `dry_run`, `git_commit` y `git_dirty` (commit del bucle y si tenía cambios sin commitear).
+`run_id`, `cyclo_penalty` (λ), `max_cyclo_delta_pct`, `cc_threshold`, `seed`, `mode` (`stream`/`batch`), `model`, `temperature`, `reasoning_effort`, `max_tokens`, `batch_max_tokens`, `batch_max_methods` y `batch_retries` (solo en batch), `stream_fallback`, `projects`, `limit`, `dry_run`, `git_commit` y `git_dirty` (commit del bucle y si tenía cambios sin commitear).
+
+Al reanudar, el bucle compara su configuración con la última cabecera del log. Si cambia λ, `max_cyclo_delta_pct`, la semilla, el modo, el modelo, la temperatura o `reasoning_effort`, se detiene (salvo con `--force-resume`). Si solo cambia el commit, avisa. Las cabeceras de un `--dry-run` no cuentan.
 
 ### `llm_call`: una petición al LLM
 
@@ -55,6 +58,7 @@ Una por método y pase. `status` es el resultado y es lo único que lee la reanu
 |---|---|---|
 | `kept` | Se aplicó el mejor candidato (S > 0) | No |
 | `keep_original` | Ningún candidato mejora lo bastante (S ≤ 0) o todos superan el límite de ciclomática | No |
+| `kept_dry_run` | Se habría aplicado, pero era un `--dry-run` | Sí |
 | `no_technique` | El método no tiene técnica recomendada | No |
 | `no_file` | El fichero no existe en la copia de trabajo | No |
 | `no_valid_candidate` | Ninguna técnica dio un candidato válido | Sí |
@@ -66,6 +70,8 @@ Con `kept`, la decisión resume el candidato aplicado con campos propios, **no**
 
 Al reanudar, un método puede tener varias decisiones (p. ej. `llm_error` y después `kept`): vale la **última**.
 
+Las decisiones con `dry_run: true` nunca cuentan al reanudar, sea cual sea su `status`.
+
 ### `tests`: suite del proyecto antes y después
 
 Con `REFACTOR_RUN_TESTS`: `baseline_seconds`, `baseline_success`, `after_seconds`, `after_success`.
@@ -75,6 +81,7 @@ Con `REFACTOR_RUN_TESTS`: `baseline_seconds`, `baseline_success`, `after_seconds
 `python -m lib.refactor_log LOG [LOG ...]` resume uno o varios logs con estas reglas (salida en texto, CSV o tabla LaTeX con `--format`):
 
 - **Candidatos válidos**: eventos `candidate` con `valid: true`. Se dan también los **únicos** por pareja (método, técnica), porque un método reprocesado deja más de una fila por pareja.
+- **Dry-run**: si el log tiene ejecuciones reales, las entradas con `dry_run: true` se ignoran. Un log que solo contiene dry-run se resume entero.
 - **Métodos y estados**: la última `decision` de cada método.
 - **Aceptados con CC ≤ umbral, Σ ΔCC, Σ ΔCyclo**: sobre las decisiones finales `kept`, con `chosen_cc`/`chosen_cyclo`.
 - Con varios logs, cuenta además cuántos candidatos válidos de cada uno son **idénticos** a los del primero (misma pareja, mismas métricas y mismo `timestamp`): un log que comparte candidatos con otro no viene de una ejecución independiente del LLM.
@@ -102,6 +109,7 @@ Diferencias que afectan a los recuentos de un log v1:
 - `extracted_cc` y `extracted_cyclo` solo se medían en Extract Method, y un método extraído que no se podía medir contaba como 0. Con las demás técnicas, un candidato que añadía métodos podía parecer mejor de lo que era.
 - La decisión `kept` repite `technique` y `candidate_cc` del candidato elegido: **contar las líneas con `candidate_cc` suma candidatos válidos y decisiones `kept`**.
 - `kept: true` marca el mejor candidato por score aunque no se aplique (también cuando el método queda `keep_original`).
+- Un `--dry-run` se registraba con `status: "kept"` y `decision: "kept(dry-run)"`. Al leer el log se reconoce por `decision` y se ignora.
 - Los candidatos no válidos no llevan `start_line`, y en modo stream un error del LLM se registra como candidato no válido.
 - Solo se registran las llamadas iniciales de cada lote, no los reintentos ni las llamadas del modo stream, así que los tokens se quedan cortos.
 - En batch, los métodos `not_found` y `no_file` se registran con `valid: true`.
