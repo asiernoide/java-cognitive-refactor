@@ -5,9 +5,12 @@ y de las definiciones de docs/ast-metrics.md, no de lo que devuelva hoy el anali
 """
 
 import functools
+import json
 import shutil
+import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -388,16 +391,17 @@ class PythonWrapperTests(TempDirTestCase):
         self.addCleanup(patcher.stop)
 
     def test_missing_source_file_does_not_run_java(self):
-        with mock.patch.object(ast.subprocess, "run") as run, captured_output():
+        with mock.patch.object(ast.subprocess, "Popen") as popen, captured_output():
             self.assertIsNone(ast.analyze_method(str(self.tmp / "nope.java"), 1))
-        run.assert_not_called()
+        popen.assert_not_called()
 
     def test_missing_java_is_reported_as_no_result(self):
         java = self.tmp / "A.java"
         java.write_text("class A { void m() {} }", encoding="utf-8")
-        with mock.patch.object(ast.subprocess, "run", side_effect=FileNotFoundError), \
-                captured_output():
+        with mock.patch.object(ast, "_server", ast._Server()), captured_output() as output, \
+                mock.patch.dict("os.environ", {"PATH": str(self.tmp)}):
             self.assertIsNone(ast.analyze_method_by_signature(str(java), "m()"))
+        self.assertIn("PATH", output.getvalue())
 
     @requires_java
     def test_unparseable_code_gives_no_result_and_a_reason(self):
@@ -415,9 +419,6 @@ class PythonWrapperTests(TempDirTestCase):
         java.write_text("class A { void m() {} }", encoding="utf-8")
         names = lambda: [m["method_name"] for m in ast.analyze_all_methods(str(java))]
         self.assertEqual(names(), ["m"])
-        with mock.patch.object(ast.subprocess, "run") as run:
-            self.assertEqual(names(), ["m"])   # mismo contenido: no arranca otra JVM
-        run.assert_not_called()
         java.write_text("class A { void m() {} void n() {} }", encoding="utf-8")
         self.assertEqual(names(), ["m", "n"])
         java.write_text("class A { void m( }", encoding="utf-8")
@@ -457,6 +458,85 @@ class PythonWrapperTests(TempDirTestCase):
         with mock.patch.object(ast.subprocess, "run", return_value=old):
             with self.assertRaisesRegex(ast.AnalyzerError, "vuelve a compilarlo"):
                 ast.scan_project_complex_methods(str(self.tmp))
+
+
+class ServerTests(TempDirTestCase):
+    """Modo serve: mismas métricas que una ejecución por medición, con un solo proceso."""
+
+    def setUp(self):
+        super().setUp()
+        self.server = ast._Server()
+        self.addCleanup(self.server.stop)
+        patcher = mock.patch.object(ast, "JAVA_ANALYZER_JAR", str(JAR))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fake_process(self, code):
+        """Sustituye al analizador por un script de Python."""
+        popen = ast.subprocess.Popen
+        self.started = []
+
+        def start(command, **options):
+            self.started.append(command)
+            return popen([sys.executable, "-c", code], **options)
+        for patcher in (mock.patch.object(ast.subprocess, "Popen", start),
+                        mock.patch.object(ast, "check_requirements")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @requires_java
+    def test_same_answers_as_one_run_per_measure(self):
+        for java in sorted(FIXTURES.rglob("*.java")):
+            every = self.server.ask({"file": str(java), "anchor": "--all"})
+            self.assertEqual(every, json.loads(run_jar(java, "--all").stdout), java.name)
+            source = java.read_bytes().decode("utf-8")
+            self.assertEqual(self.server.ask({"source": source, "anchor": "--all"}), every, java.name)
+            for m in every[:1]:
+                signature = f"{m['enclosing_class']}.{m['method_signature']}"
+                self.assertEqual(self.server.ask({"file": str(java), "anchor": signature}), m)
+                self.assertEqual(self.server.ask({"file": str(java), "anchor": str(m["method_start_line"])}), m)
+
+    @requires_java
+    def test_errors_do_not_stop_the_server(self):
+        good = {"source": 'class Año { String m() { return "ñ€😀"; } }', "anchor": "Año.m()"}
+        self.assertEqual(self.server.ask(good)["enclosing_class"], "Año")
+        process = self.server._process
+        deep = "class A { int m() { return " + "(" * 20000 + "1" + ")" * 20000 + "; } }"
+        for request, message in (({"source": "class A { void m( {", "anchor": "1"}, "Parse error"),
+                                 ({"source": "class A { }", "anchor": "m()"}, "No se encontró"),
+                                 ({"source": "class A { }", "anchor": "m("}, "Firma inválida"),
+                                 ({"source": deep, "anchor": "--all"}, "StackOverflow")):
+            with self.subTest(message=message), self.assertRaisesRegex(ast.AnalyzerError, message):
+                self.server.ask(request)
+        self.assertEqual(self.server.ask(good)["enclosing_class"], "Año")
+        self.assertIs(self.server._process, process)
+
+    @requires_java
+    def test_a_dead_process_is_replaced(self):
+        request = {"source": "class A { void m() { } }", "anchor": "--all"}
+        first = self.server.ask(request)
+        self.server._process.kill()
+        self.assertEqual(self.server.ask(request), first)
+
+    @requires_java
+    def test_threads_get_their_own_answer(self):
+        def names(i):
+            return [m["method_name"] for m in self.server.ask(
+                {"source": f"class A {{ void m{i}() {{ }} }}", "anchor": "--all"})]
+        with ThreadPoolExecutor(8) as pool:
+            self.assertEqual(list(pool.map(names, range(40))), [[f"m{i}"] for i in range(40)])
+
+    def test_a_process_that_hangs_is_stopped(self):
+        self.fake_process("import time; time.sleep(60)")
+        with self.assertRaisesRegex(ast.AnalyzerError, "no ha terminado en 0.2 s"):
+            self.server.ask({}, timeout=0.2)
+        self.assertIsNone(self.server._process)
+
+    def test_a_jar_without_server_mode_must_be_rebuilt(self):
+        self.fake_process("import sys; sys.exit('Uso: java -jar ...')")
+        with self.assertRaisesRegex(ast.AnalyzerError, "Uso: java.*vuelve a compilarlo"):
+            self.server.ask({})
+        self.assertEqual(len(self.started), 2)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 original no se toca nunca."""
 
 import unittest
+from unittest import mock
 
 from lib import workspace
 from tests.support import (TempDirTestCase, captured_output, commit_subjects, git, init_repo,
@@ -21,9 +22,10 @@ class WorkspaceTests(TempDirTestCase):
             source.parent.mkdir(parents=True)
             source.write_text(f"class A {{ /* {name} */ }}\n", encoding="utf-8")
 
-    def ensure(self, only=None):
+    def ensure(self, only=None, fresh=False):
         with captured_output():
-            return dict(workspace.ensure_workspace(str(self.projects), str(self.work), only=only))
+            return dict(workspace.ensure_workspace(str(self.projects), str(self.work), only=only,
+                                                   fresh=fresh))
 
     def test_creates_a_clean_git_copy_of_each_project(self):
         copies = self.ensure()
@@ -48,6 +50,17 @@ class WorkspaceTests(TempDirTestCase):
             workspace.git_commit(copy, "refactor: prueba", SOURCE)
         self.assertEqual(self.ensure()["alpha"], copy)
         self.assertEqual(commit_subjects(copy)[0], "refactor: prueba")
+
+    def test_two_fresh_copies_in_the_same_second_keep_both_results(self):
+        with mock.patch("time.strftime", return_value="20260101-000000"), captured_output():
+            copy = self.ensure(only=["alpha"])["alpha"]
+            for i in range(3):
+                (copy / SOURCE).write_text(f"class A {{ int refactored{i}; }}\n", encoding="utf-8")
+                workspace.git_commit(copy, "refactor: x", SOURCE)
+                copy = self.ensure(only=["alpha"], fresh=True)["alpha"]
+        branches = git(copy, "branch", "--list", "previa/*", "--format=%(refname:short)").split()
+        saved = {git(copy, "show", f"{b}:{SOURCE}").split()[-2] for b in branches}
+        self.assertEqual(saved, {"refactored0;", "refactored1;", "refactored2;"})
 
     def test_a_fresh_copy_starts_from_the_project_and_keeps_old_refactors_in_a_branch(self):
         for name in ("alpha", "beta"):   # con y sin historial git en el proyecto

@@ -5,7 +5,7 @@ Lee el dataset clasificado y, para cada método con alguna técnica recomendada:
 
     preparar    localizarlo en la copia de trabajo (out/) y medirlo
     generar     pedir al LLM un refactor por técnica
-    evaluar     insertar cada refactor en la copia, medirlo y deshacerlo
+    evaluar     medir cada refactor insertado en su fichero, en memoria
     reintentar  las técnicas rechazadas, con su error exacto
     decidir     aplicar y commitear el mejor si S = ΔCC − λ·max(0, ΔCyclo) > 0
 
@@ -164,7 +164,7 @@ class Loop:
                 continue
             self.stats["candidatos"] += 1
             try:
-                measured = candidates.evaluate(method.work_path, method.file,
+                measured = candidates.evaluate(method.work_path / method.file,
                                                candidates.method_id(method.base),
                                                p.main_method, p.new_methods)
             except InvalidCandidate as e:
