@@ -75,10 +75,28 @@ De este modo, el conjunto de métodos detectados coincide con el que SonarQube r
 |---|---|---|
 | `foreach_count` | int | Número total de bucles `for-each` en el método. Un número elevado sugiere que el método podría beneficiarse de la API de streams de Java. |
 | `simple_foreach_count` | int | Número de bucles `for-each` cuyo cuerpo no contiene ninguna estructura de control anidada (`if`, bucles, `try/catch`, `switch`). Estos son los más directamente convertibles a una operación de stream (`map`, `forEach`, `collect`). |
-| `map_candidate_loops` | int | Foreach cuyo cuerpo contiene **un único statement que no es un `if`**. Transformación directa de cada elemento, candidato a `stream().map().collect()`. Ejemplo: `for (User u : users) { result.add(u.getName()); }` |
-| `filter_map_candidate_loops` | int | Foreach cuyo cuerpo contiene **un único `if` sin `else`** con un statement simple dentro. Combina filtrado y transformación, candidato a `stream().filter().collect()`. Ejemplo: `for (User u : users) { if (u.isActive()) result.add(u); }` |
-| `reduce_candidate_loops` | int | Foreach que **acumula un resultado** con a lo sumo un `if` de guarda y sin bucles anidados. Candidato a `stream().filter().reduce()` o `stream().collect()`. Ejemplo: `for (int n : numbers) { if (n > 0) total += n; }` |
+| `map_candidate_loops` | int | Foreach cuyo cuerpo es **una única sentencia simple que no acumula**. Transformación directa de cada elemento, candidato a `stream().map().collect()`. Ejemplo: `for (User u : users) { result.add(u.getName()); }` |
+| `filter_map_candidate_loops` | int | Foreach cuyo cuerpo es **un único `if` sin `else`** con una única sentencia simple dentro que no acumula. Combina filtrado y transformación, candidato a `stream().filter().map().collect()`. Ejemplo: `for (User u : users) { if (u.isActive()) result.add(u.getName()); }` |
+| `reduce_candidate_loops` | int | Foreach que **acumula en una variable declarada fuera del bucle**, con una o dos sentencias simples en total y, como mucho, un `if` de guarda sin `else`. Candidato a `stream().filter().reduce()` o `stream().collect()`. Ejemplo: `for (int n : numbers) { if (n > 0) total += n; }` |
 | `loop_body_max_statements` | int | Máximo número de statements dentro del cuerpo de un mismo bucle (`for`, `foreach`, `while`, `do-while`). Valores bajos (1-2) indican bucles trivialmente convertibles a stream; valores altos (5+) indican bucles que requerirían una reescritura mayor y que probablemente deban extraerse a un método propio. |
+
+### Cómo se reparten los foreach entre los tres patrones
+
+Cada `for-each` cuenta como mucho en uno de los tres patrones (`map`, `filter_map` o `reduce`):
+
+- **Sentencia simple:** una expresión o la declaración de una variable local, sin estructuras de control dentro. Si en el cuerpo hay un bucle, `try`, `switch`, `return`, `throw`, `break` o `continue`, el bucle no es candidato a ninguno. Los `;` sueltos no cuentan.
+- **Acumulación:** `x += e` (o cualquier asignación compuesta), `x++`, `x = … x …` (p. ej. `max = Math.max(max, e)`) y el máximo o mínimo con guarda, `if (e > max) max = e`. `x` tiene que ser una variable o un campo propio declarado fuera del bucle. `lista.add(e)` no es una acumulación: es el resultado de un `map` o un `filter`.
+- **La acumulación decide.** `total += n` cuenta en `reduce` aunque sea la única sentencia del cuerpo.
+- **Un índice no es una acumulación.** En `a[i] = x; i++;`, `i` lo usa otra sentencia del cuerpo, así que el bucle no cuenta.
+
+| Bucle | `map` | `filter_map` | `reduce` |
+|---|:-:|:-:|:-:|
+| `for (String s : in) out.add(s.trim());` | 1 | 0 | 0 |
+| `for (String s : in) { if (s != null) out.add(s); }` | 0 | 1 | 0 |
+| `for (int n : xs) { if (n > 0) total += n; }` | 0 | 0 | 1 |
+| `for (X x : xs) { sum += x.a; count++; }` | 0 | 0 | 1 |
+| `for (int n : xs) { if (n > 0) foo(); bar(); }` | 0 | 0 | 0 |
+| `for (int n : xs) { if (n > 0) return n; }` | 0 | 0 | 0 |
 
 ---
 

@@ -10,13 +10,20 @@ import com.github.javaparser.ast.body.ConstructorDeclaration;
 import com.github.javaparser.ast.body.EnumConstantDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.TypeDeclaration;
+import com.github.javaparser.ast.body.VariableDeclarator;
 import com.github.javaparser.ast.stmt.*;
+import com.github.javaparser.ast.expr.AssignExpr;
 import com.github.javaparser.ast.expr.BinaryExpr;
 import com.github.javaparser.ast.expr.ConditionalExpr;
+import com.github.javaparser.ast.expr.Expression;
+import com.github.javaparser.ast.expr.FieldAccessExpr;
 import com.github.javaparser.ast.expr.LambdaExpr;
 import com.github.javaparser.ast.expr.MethodCallExpr;
+import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
 import com.github.javaparser.ast.expr.SwitchExpr;
+import com.github.javaparser.ast.expr.ThisExpr;
+import com.github.javaparser.ast.expr.UnaryExpr;
 import com.github.javaparser.ast.stmt.ReturnStmt;
 import com.github.javaparser.ast.stmt.TryStmt;
 import com.github.javaparser.ast.stmt.SwitchStmt;
@@ -33,6 +40,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
@@ -600,9 +608,9 @@ public class ASTAnalyzer {
         List<ForEachStmt> foreachLoops = method.findAll(ForEachStmt.class);
         m.foreach_count              = foreachLoops.size();
         m.simple_foreach_count       = countSimpleForeachLoops(foreachLoops);
-        m.map_candidate_loops        = countMapCandidateLoops(foreachLoops);
-        m.filter_map_candidate_loops = countFilterMapCandidateLoops(foreachLoops);
-        m.reduce_candidate_loops     = countReduceCandidateLoops(foreachLoops);
+        m.map_candidate_loops        = countLoops(foreachLoops, LoopPattern.MAP);
+        m.filter_map_candidate_loops = countLoops(foreachLoops, LoopPattern.FILTER_MAP);
+        m.reduce_candidate_loops     = countLoops(foreachLoops, LoopPattern.REDUCE);
 
         // Métricas adicionales
         m.return_count              = method.findAll(ReturnStmt.class).size();
@@ -780,112 +788,135 @@ public class ASTAnalyzer {
     }
 
     // -------------------------------------------------------------------------
-    // FOREACH CANDIDATOS A STREAM/LAMBDA — PATRÓN MAP
+    // FOREACH CANDIDATOS A STREAM/LAMBDA
     //
-    // Un foreach es candidato a map() cuando su cuerpo contiene un único
-    // statement: una transformación directa de cada elemento.
+    // Cada foreach encaja como mucho en UN patrón. En los tres, el cuerpo solo puede
+    // tener sentencias simples (isSimpleStatement) y, opcionalmente, un if de guarda
+    // sin else:
     //
-    // Ejemplo:
-    //   for (User u : users) { result.add(u.getName()); }
-    //   → users.stream().map(User::getName).collect(toList())
+    //   REDUCE      acumula en una variable declarada fuera del bucle; una o dos
+    //               sentencias simples en total, con o sin guarda.
+    //                 for (int n : numbers) { if (n > 0) total += n; }
+    //                 → numbers.stream().filter(n -> n > 0).reduce(0, Integer::sum)
+    //   MAP         una única sentencia simple que no acumula.
+    //                 for (User u : users) { result.add(u.getName()); }
+    //                 → users.stream().map(User::getName).collect(toList())
+    //   FILTER_MAP  un único if de guarda con una única sentencia simple que no acumula.
+    //                 for (User u : users) { if (u.isActive()) result.add(u); }
+    //                 → users.stream().filter(User::isActive).collect(toList())
+    //
+    // La acumulación decide: `total += n` es REDUCE aunque sea la única sentencia.
     // -------------------------------------------------------------------------
 
-    private static int countMapCandidateLoops(List<ForEachStmt> loops) {
-        int count = 0;
-        for (ForEachStmt loop : loops) {
-            if (isMapCandidate(loop)) count++;
+    private enum LoopPattern { MAP, FILTER_MAP, REDUCE, NONE }
+
+    private static int countLoops(List<ForEachStmt> loops, LoopPattern pattern) {
+        return (int) loops.stream().filter(loop -> loopPattern(loop) == pattern).count();
+    }
+
+    private static LoopPattern loopPattern(ForEachStmt loop) {
+        List<Statement> body = statementsOf(loop.getBody());
+        List<Statement> simple = new ArrayList<>();
+        IfStmt guard = null;
+        for (Statement s : body) {
+            if (s instanceof IfStmt ifStmt) {
+                if (guard != null || ifStmt.getElseStmt().isPresent()) return LoopPattern.NONE;
+                guard = ifStmt;
+                simple.addAll(statementsOf(ifStmt.getThenStmt()));
+            } else {
+                simple.add(s);
+            }
         }
-        return count;
-    }
-
-    private static boolean isMapCandidate(ForEachStmt loop) {
-        List<Statement> stmts = getBodyStatements(loop);
-        // Cuerpo de exactamente un statement y sin if (eso sería filter+map)
-        return stmts.size() == 1 && !(stmts.get(0) instanceof IfStmt);
-    }
-
-    // -------------------------------------------------------------------------
-    // FOREACH CANDIDATOS A STREAM/LAMBDA — PATRÓN FILTER+MAP
-    //
-    // Un foreach es candidato a filter().map() cuando su cuerpo contiene
-    // un único if simple (sin anidamiento) con una operación dentro.
-    //
-    // Ejemplo:
-    //   for (User u : users) { if (u.isActive()) result.add(u); }
-    //   → users.stream().filter(User::isActive).collect(toList())
-    // -------------------------------------------------------------------------
-
-    private static int countFilterMapCandidateLoops(List<ForEachStmt> loops) {
-        int count = 0;
-        for (ForEachStmt loop : loops) {
-            if (isFilterMapCandidate(loop)) count++;
+        if (simple.isEmpty() || simple.size() > 2
+                || !simple.stream().allMatch(ASTAnalyzer::isSimpleStatement)) {
+            return LoopPattern.NONE;
         }
-        return count;
+        if (accumulates(loop, simple, guard)) return LoopPattern.REDUCE;
+        if (body.size() != 1 || simple.size() != 1) return LoopPattern.NONE;
+        return guard == null ? LoopPattern.MAP : LoopPattern.FILTER_MAP;
     }
 
-    private static boolean isFilterMapCandidate(ForEachStmt loop) {
-        List<Statement> stmts = getBodyStatements(loop);
-        if (stmts.size() != 1) return false;
-        if (!(stmts.get(0) instanceof IfStmt ifStmt)) return false;
-
-        // El if no debe tener else (eso complicaría la transformación)
-        if (ifStmt.getElseStmt().isPresent()) return false;
-
-        // El cuerpo del if debe ser un statement simple, sin bucles ni ifs anidados
-        Statement inner = unwrapBlock(ifStmt.getThenStmt());
-        return !(inner instanceof IfStmt)
-            && !(inner instanceof ForEachStmt)
-            && !(inner instanceof ForStmt)
-            && !(inner instanceof WhileStmt);
+    /** Sentencias de un cuerpo (con o sin llaves), sin contar los `;` sueltos. */
+    private static List<Statement> statementsOf(Statement body) {
+        List<Statement> statements = body instanceof BlockStmt block ? block.getStatements() : List.of(body);
+        return statements.stream().filter(s -> !(s instanceof EmptyStmt)).toList();
     }
 
-    // -------------------------------------------------------------------------
-    // FOREACH CANDIDATOS A STREAM/LAMBDA — PATRÓN REDUCE
-    //
-    // Un foreach es candidato a reduce()/collect() cuando acumula un resultado
-    // (suma, conteo, concatenación) con a lo sumo un if de guarda, sin bucles
-    // anidados que compliquen la transformación.
-    //
-    // Ejemplo:
-    //   for (int n : numbers) { if (n > 0) total += n; }
-    //   → numbers.stream().filter(n -> n > 0).reduce(0, Integer::sum)
-    // -------------------------------------------------------------------------
+    /**
+     * Sentencia simple: una expresión o la declaración de una variable local, sin
+     * estructuras de control dentro (tampoco en una lambda). Deja fuera bucles, if,
+     * try, switch, return, throw, break y continue, que no caben en un map o un filter.
+     */
+    private static boolean isSimpleStatement(Statement s) {
+        return s instanceof ExpressionStmt && s.findFirst(Node.class, ASTAnalyzer::isControlFlow).isEmpty();
+    }
 
-    private static int countReduceCandidateLoops(List<ForEachStmt> loops) {
-        int count = 0;
-        for (ForEachStmt loop : loops) {
-            if (isReduceCandidate(loop)) count++;
+    private static boolean isControlFlow(Node n) {
+        return n instanceof IfStmt || n instanceof ForStmt || n instanceof ForEachStmt
+                || n instanceof WhileStmt || n instanceof DoStmt || n instanceof TryStmt
+                || n instanceof SwitchStmt || n instanceof SwitchExpr;
+    }
+
+    /**
+     * True si alguna sentencia acumula en una variable (o campo) declarada fuera del
+     * bucle. No cuenta una variable que use otra sentencia del cuerpo: el índice de
+     * `a[i] = x; i++;` avanza con el bucle, pero no es su resultado.
+     */
+    private static boolean accumulates(ForEachStmt loop, List<Statement> simple, IfStmt guard) {
+        Set<String> declaredInLoop = new HashSet<>();
+        loop.findAll(VariableDeclarator.class).forEach(v -> declaredInLoop.add(v.getNameAsString()));
+        for (Statement s : simple) {
+            Optional<String> target = accumulationTarget((ExpressionStmt) s, guard);
+            if (target.isPresent() && !declaredInLoop.contains(target.get())
+                    && simple.stream().noneMatch(other -> other != s && mentions(other, target.get()))) {
+                return true;
+            }
         }
-        return count;
+        return false;
     }
 
-    private static boolean isReduceCandidate(ForEachStmt loop) {
-        List<Statement> stmts = getBodyStatements(loop);
-
-        // Ya cubierto por map o filter+map
-        if (stmts.size() == 1) return false;
-
-        // Máximo dos statements: un if de guarda y una acumulación
-        if (stmts.size() > 2) return false;
-
-        boolean hasIf = stmts.stream().anyMatch(s -> s instanceof IfStmt);
-        boolean noNestedLoops =
-                loop.findAll(ForEachStmt.class).size() <= 1 &&
-                loop.findAll(ForStmt.class).isEmpty()       &&
-                loop.findAll(WhileStmt.class).isEmpty();
-
-        return hasIf && noNestedLoops;
+    /**
+     * Variable en la que acumula una sentencia: `x += e` (o cualquier asignación
+     * compuesta), `x++`, `x = … x …` (p. ej. Math.max(x, e)) y el máximo o mínimo
+     * escrito con guarda, `if (e > x) x = e`.
+     */
+    private static Optional<String> accumulationTarget(ExpressionStmt statement, IfStmt guard) {
+        Expression e = statement.getExpression();
+        if (e instanceof UnaryExpr unary) {
+            return switch (unary.getOperator()) {
+                case PREFIX_INCREMENT, PREFIX_DECREMENT, POSTFIX_INCREMENT, POSTFIX_DECREMENT ->
+                        variableName(unary.getExpression());
+                default -> Optional.empty();
+            };
+        }
+        if (!(e instanceof AssignExpr assign)) return Optional.empty();
+        return variableName(assign.getTarget()).filter(name ->
+                assign.getOperator() != AssignExpr.Operator.ASSIGN
+                        || mentions(assign.getValue(), name)
+                        || comparesWith(guard, name));
     }
 
-    // -------------------------------------------------------------------------
-    // HELPER: obtener los statements del cuerpo de un foreach
-    // -------------------------------------------------------------------------
+    /** Nombre de una variable (`x`) o de un campo propio (`this.x`); vacío en `a[i]` u `o.x`. */
+    private static Optional<String> variableName(Expression e) {
+        if (e instanceof NameExpr name) return Optional.of(name.getNameAsString());
+        if (e instanceof FieldAccessExpr field && field.getScope() instanceof ThisExpr) {
+            return Optional.of(field.getNameAsString());
+        }
+        return Optional.empty();
+    }
 
-    private static List<Statement> getBodyStatements(ForEachStmt loop) {
-        Statement body = loop.getBody();
-        return body instanceof BlockStmt block
-                ? block.getStatements()
-                : List.of(body);
+    private static boolean mentions(Node node, String variable) {
+        return node.findFirst(Expression.class,
+                e -> variableName(e).filter(variable::equals).isPresent()).isPresent();
+    }
+
+    /** True si la guarda compara (<, <=, >, >=) algo con la variable. */
+    private static boolean comparesWith(IfStmt guard, String variable) {
+        return guard != null && guard.getCondition().findFirst(BinaryExpr.class, b ->
+                switch (b.getOperator()) {
+                    case LESS, LESS_EQUALS, GREATER, GREATER_EQUALS -> mentions(b, variable);
+                    default -> false;
+                }).isPresent();
     }
 
     // -------------------------------------------------------------------------

@@ -22,7 +22,7 @@ Sustituye un `foreach` con transformación elemento a elemento por `stream().map
 |---|---|
 | Se activa si hay **al menos 1** bucle candidato a map | `map_candidate_loops > 0` |
 
-`map_candidate_loops` cuenta bucles `foreach` cuyo cuerpo es un único statement que no es un `if`: una transformación directa por elemento.
+`map_candidate_loops` cuenta bucles `foreach` cuyo cuerpo es una única sentencia simple que no acumula: una transformación directa por elemento.
 
 ### 3. Lambda Filter + Map (`refactor_lambda_filter_map`)
 
@@ -32,7 +32,7 @@ Sustituye un `foreach` con filtrado y transformación por `stream().filter().map
 |---|---|
 | Se activa si hay **al menos 1** bucle candidato a filter+map | `filter_map_candidate_loops > 0` |
 
-`filter_map_candidate_loops` cuenta bucles `foreach` con un único `if` sin `else` que contiene un statement simple.
+`filter_map_candidate_loops` cuenta bucles `foreach` con un único `if` sin `else` que contiene una única sentencia simple que no acumula.
 
 ### 4. Lambda Reduce (`refactor_lambda_reduce`)
 
@@ -42,7 +42,9 @@ Sustituye un `foreach` con acumulación por `stream().reduce()`.
 |---|---|
 | Se activa si hay **al menos 1** bucle candidato a reduce | `reduce_candidate_loops > 0` |
 
-`reduce_candidate_loops` cuenta bucles `foreach` que acumulan un resultado con a lo sumo un `if` de guarda, sin bucles anidados.
+`reduce_candidate_loops` cuenta bucles `foreach` que acumulan en una variable declarada fuera del bucle, con una o dos sentencias simples y a lo sumo un `if` de guarda sin `else`.
+
+Cada bucle cuenta en uno de los tres patrones como mucho. Las definiciones de «sentencia simple» y «acumulación» y el reparto están en [ast-metrics.md](ast-metrics.md#cómo-se-reparten-los-foreach-entre-los-tres-patrones).
 
 ### 5. Extract Method (`refactor_extract_method`)
 
