@@ -142,16 +142,17 @@ SYSTEM_PROMPT_BATCH = (
 SYSTEM_PROMPT_BATCH_RETRY = (
     "You are an expert Java refactoring assistant specialized in reducing cognitive "
     "complexity. You receive a JSON object with an array of Java methods that FAILED in "
-    "a previous refactoring attempt. Each method includes an \"error\" field with the "
-    "exact error (typically a Java parser/compile error) that the previous attempt "
-    "produced. Respond ONLY with a JSON object with a single field \"refactors\": an "
-    "array of entries, one per input method id (every method must be retried). Each "
+    "a previous refactoring attempt. Each method includes an \"errors\" object that maps "
+    "each technique to retry to the exact error (typically a Java parser/compile error) "
+    "that the previous attempt with that technique produced. Respond ONLY with a JSON "
+    "object with a single field \"refactors\": an array of entries. For EVERY method id, "
+    "provide ONE entry for EACH technique in its \"techniques\" array. Each "
     "entry must be a JSON object with exactly: \"id\" (the input method id, an integer), "
     "\"technique\" (one of the allowed techniques for that method), \"main_method\" (the "
     "refactored original method as a single Java method declaration with the exact same "
     "signature as the input), and \"new_methods\" (an array of new private Java method "
     "declarations; an empty array when the technique is not Extract Method). FIX the "
-    "error shown in each method's \"error\" field: the result MUST be syntactically "
+    "errors shown in each method's \"errors\" field: the result MUST be syntactically "
     "valid Java that parses. Preserve behavior exactly. No text outside the JSON."
 )
 
@@ -393,33 +394,44 @@ def request_refactor(client, technique: str, signature: str, source: str):
     return clean_code(content), [], usage
 
 
+def token_usage(usage: dict | None) -> dict:
+    """Tokens de una llamada tal como los informa el proveedor (None = no los informa)."""
+    usage = usage or {}
+    return {"prompt_tokens": usage.get("prompt_tokens"),
+            "completion_tokens": usage.get("completion_tokens"),
+            "tokens": usage.get("total_tokens")}
+
+
 def try_technique(client, project: str, work_path: Path, rel_file: str, start_line: int,
-                  base: dict, technique: str) -> dict | None:
+                  base: dict, technique: str, origin: str = "stream") -> dict | None:
     """Aplica una técnica (LLM → aplicar → medir → deshacer) y devuelve el candidato."""
     signature = base["method_signature"]
     where = dict(project=project, file=rel_file, start_line=start_line,
                  signature=signature, technique=technique)
     current = locate_in_copy(work_path / rel_file, cand.method_id(base))
     if current is None:
-        log_rejected_candidate(**where, reason="no se encuentra el método en la copia de trabajo")
+        log_rejected_candidate(**where, origin=origin,
+                               reason="no se encuentra el método en la copia de trabajo")
         return None
     source = extract_source(work_path / rel_file, current)
 
     try:
         main_code, new_methods, usage = request_refactor(client, technique, signature, source)
     except llm_client.LLMError as e:
-        log_entry(LLM_CALL, **where, mode="stream", ok=False, reason=f"LLM error: {e}")
+        log_entry(LLM_CALL, **where, mode="stream", ok=False, reason=f"LLM error: {e}",
+                  **token_usage(e.usage))
         return None
-    tokens = (usage or {}).get("total_tokens", 0)
-    log_entry(LLM_CALL, **where, mode="stream", ok=True, tokens=tokens)
+    used = token_usage(usage)
+    log_entry(LLM_CALL, **where, mode="stream", ok=True, **used)
 
     if not looks_like_java_method(main_code):
-        log_rejected_candidate(**where, reason="salida del LLM vacía o demasiado corta")
+        log_rejected_candidate(**where, origin=origin,
+                               reason="salida del LLM vacía o demasiado corta")
         return None
 
     candidate, _reason = evaluate_candidate(work_path, rel_file, base, technique,
-                                            main_code, new_methods, project, tokens=tokens,
-                                            start_line=start_line)
+                                            main_code, new_methods, project, origin=origin,
+                                            tokens=used["tokens"], start_line=start_line)
     return candidate
 
 
@@ -435,13 +447,14 @@ def locate_in_copy(full_path: Path, target: tuple[str, str]) -> dict | None:
 
 def evaluate_candidate(work_path: Path, rel_file: str, base: dict,
                        technique: str, main_code: str, new_methods: list,
-                       project: str, tokens: int = 0,
+                       project: str, origin: str, tokens: int | None = None,
                        start_line: int | None = None) -> tuple[dict | None, str | None]:
     """Aplica → mide → revierte. Devuelve (candidato, None) o (None, motivo del rechazo).
 
     La CC y la ciclomática del candidato son el TOTAL del código que añade: el método
     principal más todos los métodos nuevos, con cualquier técnica. Así, mover la
-    complejidad a otro método no cuenta como reducirla.
+    complejidad a otro método no cuenta como reducirla. `tokens` solo se indica cuando la
+    llamada generó este candidato y nada más.
     """
     full_path = work_path / rel_file
     target = cand.method_id(base)
@@ -449,7 +462,7 @@ def evaluate_candidate(work_path: Path, rel_file: str, base: dict,
     def reject(reason: str) -> tuple[None, str]:
         log_rejected_candidate(project=project, file=rel_file, start_line=start_line,
                                signature=base["method_signature"], technique=technique,
-                               reason=reason)
+                               origin=origin, reason=reason)
         return None, reason
 
     current = locate_in_copy(full_path, target)
@@ -471,7 +484,7 @@ def evaluate_candidate(work_path: Path, rel_file: str, base: dict,
     except cand.InvalidCandidate as e:
         return reject(str(e))
 
-    return {"technique": technique, "tokens": tokens, "code": main_code,
+    return {"technique": technique, "origin": origin, "tokens": tokens, "code": main_code,
             "new_methods": new_methods, **measured}, None
 
 
@@ -498,10 +511,11 @@ def log_entry(event: str, **fields):
 
 
 def log_rejected_candidate(project: str, file: str, start_line: int | None, signature: str,
-                           technique: str, reason: str) -> None:
+                           technique: str, origin: str, reason: str) -> None:
     """Candidato generado por el LLM que no llega a medirse (no válido)."""
     log_entry(CANDIDATE, project=project, file=file, start_line=start_line,
-              signature=signature, technique=technique, valid=False, reason=reason)
+              signature=signature, technique=technique, origin=origin, valid=False,
+              reason=reason)
 
 
 def log_decision(project: str, file: str, start_line: int, status: str, **fields) -> None:
@@ -647,11 +661,12 @@ def warn_if_different(orig_path: Path, orig_meta: dict, full_path: Path, base: d
 
 def generate_stream_candidates(client, project: str, work_path: Path, rel_file: str,
                                start_line: int, base: dict, techniques: list[str],
-                               stats: dict) -> list[dict]:
+                               stats: dict, origin: str = "stream") -> list[dict]:
     """Genera candidatos en modo stream (una llamada LLM por técnica)."""
     candidates = []
     for t in techniques:
-        candidate = try_technique(client, project, work_path, rel_file, start_line, base, t)
+        candidate = try_technique(client, project, work_path, rel_file, start_line, base, t,
+                                  origin=origin)
         if candidate is not None:
             candidates.append(candidate)
         stats["candidates"] += 1
@@ -739,15 +754,16 @@ def log_candidates(project: str, rel_file: str, start_line: int, signature: str,
     """Registra cada candidato válido con su score; `kept` solo es True en el que se
     aplica al método (en ninguno si el método se queda como estaba)."""
     for c in candidates:
+        tokens = {"tokens": c["tokens"]} if c["tokens"] is not None else {}
         log_entry(CANDIDATE, project=project, file=rel_file, start_line=start_line,
-                  signature=signature, technique=c["technique"],
+                  signature=signature, technique=c["technique"], origin=c["origin"],
                   base_cc=base_cc, base_cyclo=base_cyclo,
                   candidate_cc=c["cc"], candidate_cyclo=c["cyclo"],
                   candidate_loc=c["loc"], candidate_invocations=c["invocations"],
                   main_cc=c.get("main_cc"), extracted_cc=c.get("extracted_cc"),
                   main_cyclo=c.get("main_cyclo"), extracted_cyclo=c.get("extracted_cyclo"),
                   new_method_count=c.get("new_method_count"),
-                  score=c.get("score"), tokens=c["tokens"],
+                  score=c.get("score"), **tokens,
                   valid=True, kept=(c is applied))
 
 
@@ -872,26 +888,29 @@ def _batch_tokens(entries: list[dict]) -> int:
                    for e in entries))
 
 
-def _batch_call(client, entries: list[dict], stats: dict,
-                errors: dict | None = None) -> tuple[dict | None, dict | None]:
-    """Una llamada batch (streaming + guardia de reloj). Con `errors` reenvía los
-    fallidos con el error exacto (prompt de reintento)."""
+def _batch_call(client, entries: list[dict], stats: dict) -> dict | None:
+    """Una llamada batch (streaming + guardia de reloj); devuelve el JSON del LLM o None.
+
+    Si las entradas llevan `errors` ({técnica: error}) es un reintento dirigido: se pide
+    solo lo que falló, con su error exacto.
+    """
     project = entries[0]["project"]
+    retry = "errors" in entries[0]
     methods = []
     for i, e in enumerate(entries):
         m = {"id": i, "signature": e["signature"], "techniques": e["techniques"],
              "source": e["source"]}
-        if errors:
-            m["error"] = errors.get(i, "")
+        if retry:
+            m["errors"] = e["errors"]
         methods.append(m)
     user = json.dumps({"methods": methods}, ensure_ascii=False)
-    system = SYSTEM_PROMPT_BATCH_RETRY if errors else SYSTEM_PROMPT_BATCH
+    system = SYSTEM_PROMPT_BATCH_RETRY if retry else SYSTEM_PROMPT_BATCH
     est = _batch_tokens(entries)  # guardia adaptativa
     # Deadline TOTAL generoso: la salida de extract_method puede ser enorme (p. ej.
     # ~90k tokens en un método grande). El corte por stream silencioso lo hace
     # LLM_STALL_TIMEOUT en el cliente, así que aquí podemos permitir mucho tiempo.
     guard = min(2400, max(REFACTOR_BATCH_TIMEOUT, int(est / 30) * 3 + 300))
-    where = dict(project=project, mode="batch", retry=bool(errors), methods=len(entries),
+    where = dict(project=project, mode="batch", retry=retry, methods=len(entries),
                  start_lines=[e["start_line"] for e in entries])
     for attempt in range(3):
         try:
@@ -899,14 +918,14 @@ def _batch_call(client, entries: list[dict], stats: dict,
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ], max_tokens=REFACTOR_BATCH_MAX_TOKENS, timeout=guard, stream=True)
-            log_entry(LLM_CALL, **where, ok=True,
-                      tokens=(usage or {}).get("total_tokens", 0))
-            return data, usage
+            log_entry(LLM_CALL, **where, ok=True, **token_usage(usage))
+            return data
         except llm_client.LLMError as e:
             stats["llm_errors"] += 1
-            log_entry(LLM_CALL, **where, ok=False, reason=f"LLM error: {e}")
+            log_entry(LLM_CALL, **where, ok=False, reason=f"LLM error: {e}",
+                      **token_usage(e.usage))
             time.sleep(3 ** attempt)
-    return None, None
+    return None
 
 
 def _group_refactors(data: dict | None) -> dict[int, list[dict]]:
@@ -918,111 +937,112 @@ def _group_refactors(data: dict | None) -> dict[int, list[dict]]:
 
 
 def _evaluate_batch_method(work_path: Path, entry: dict, refactors: list[dict],
-                           batch_tokens: int, stats: dict) -> tuple[list[dict], str]:
-    """Evalúa los refactors de un método; devuelve (candidatos, error_concatenado)."""
+                           stats: dict) -> tuple[list[dict], dict[str, str]]:
+    """Evalúa los refactors de un método. Devuelve (candidatos, {técnica: error}) con
+    las técnicas pedidas que no han dado ningún candidato válido."""
     candidates = []
-    errors = []
+    errors = {}
+    origin = "batch_retry" if "errors" in entry else "batch"
     where = dict(project=entry["project"], file=entry["rel_file"],
-                 start_line=entry["start_line"], signature=entry["signature"])
+                 start_line=entry["start_line"], signature=entry["signature"], origin=origin)
     for r in refactors:
         technique = r.get("technique")
         main_code = r.get("main_method") or ""
         new_methods = r.get("new_methods") or []
         if technique not in entry["techniques"]:
-            errors.append(f"técnica '{technique}' no permitida")
             log_rejected_candidate(**where, technique=str(technique),
                                    reason=f"técnica '{technique}' no permitida")
             continue
         if not looks_like_java_method(main_code):
-            errors.append("salida vacía o demasiado corta")
+            errors[technique] = "salida vacía o demasiado corta"
             log_rejected_candidate(**where, technique=technique,
                                    reason="salida del LLM vacía o demasiado corta")
             continue
         candidate, reason = evaluate_candidate(work_path, entry["rel_file"], entry["base"],
                                                technique, main_code, new_methods,
-                                               entry["project"], tokens=batch_tokens,
+                                               entry["project"], origin=origin,
                                                start_line=entry["start_line"])
         if candidate is not None:
             candidates.append(candidate)
         else:
-            errors.append(reason)
+            errors[technique] = reason
         stats["candidates"] += 1
-    if not refactors:
-        errors.append("el LLM no devolvió ningún refactor para este método")
-    return candidates, " | ".join(dict.fromkeys(errors))
+
+    solved = {c["technique"] for c in candidates}
+    failed = {}
+    for technique in entry["techniques"]:
+        if technique in solved:
+            continue
+        if technique not in errors:
+            errors[technique] = "el LLM no devolvió ningún refactor con esta técnica"
+            log_rejected_candidate(**where, technique=technique, reason=errors[technique])
+        failed[technique] = errors[technique]
+    return candidates, failed
 
 
-def _retry_batch(client, work_path: Path, failed: list[tuple[int, dict, str]],
-                 batch_tokens: int, stats: dict, retries_left: int):
-    """Reintenta solo los fallidos con su error exacto; devuelve (resueltos, pendientes).
+def _retry_batch(client, work_path: Path, failed: dict[int, dict], found: dict[int, list],
+                 stats: dict, retries_left: int) -> dict[int, dict]:
+    """Reintenta cada pareja método–técnica que falló, con su error exacto.
 
-    Cada elemento conserva su índice original en el lote (primer campo) para
-    poder devolver los estados alineados con las entradas del lote.
+    `failed` asocia la posición de cada método en el lote con su entrada reducida a las
+    técnicas pendientes. Añade los candidatos a `found` y devuelve lo que siga pendiente.
     """
-    results = []
     while failed and retries_left > 0:
         retries_left -= 1
         stats["batch_retries"] += 1
-        entries = [e for _i, e, _err in failed]
-        errors = {pos: err for pos, (_i, _e, err) in enumerate(failed)}
-        data, _usage = _batch_call(client, entries, stats, errors=errors)
+        data = _batch_call(client, list(failed.values()), stats)
         if data is None:
             # si el reintento falla del todo, partir y reintentar cada mitad
-            if len(entries) > 1:
-                mid = len(entries) // 2
-                r1, f1 = _retry_batch(client, work_path, failed[:mid], batch_tokens,
-                                      stats, retries_left)
-                r2, f2 = _retry_batch(client, work_path, failed[mid:], batch_tokens,
-                                      stats, retries_left)
-                return results + r1 + r2, f1 + f2
+            if len(failed) > 1:
+                items = list(failed.items())
+                mid = len(items) // 2
+                return {i: e for half in (items[:mid], items[mid:])
+                        for i, e in _retry_batch(client, work_path, dict(half), found,
+                                                 stats, retries_left).items()}
             break
         by_id = _group_refactors(data)
-        new_failed = []
-        for pos, (i, e, _old) in enumerate(failed):
-            cands, err = _evaluate_batch_method(work_path, e, by_id.get(pos, []),
-                                                batch_tokens, stats)
-            if cands:
-                results.append((i, e, cands))
-            else:
-                new_failed.append((i, e, err or "el LLM no devolvió ningún refactor válido"))
-        failed = new_failed
-    return results, failed
+        pending = {}
+        for pos, (i, e) in enumerate(failed.items()):
+            candidates, errors = _evaluate_batch_method(work_path, e, by_id.get(pos, []), stats)
+            found[i].extend(candidates)
+            if errors:
+                pending[i] = _only_failed(e, errors)
+        failed = pending
+    return failed
 
 
-def _stream_fallback(client, work_path: Path, entry: dict, dry_run: bool, stats: dict) -> str | None:
-    """Último recurso para un método que agotó los reintentos de batch: reintento
-    individual (modo stream), una llamada por técnica. Devuelve el estado final
-    (vía finalize_method) o None si no generó ningún candidato válido."""
-    candidates = generate_stream_candidates(client, entry["project"], work_path,
-                                            entry["rel_file"], entry["start_line"],
-                                            entry["base"], entry["techniques"], stats)
+def _only_failed(entry: dict, errors: dict[str, str]) -> dict:
+    """La entrada de un método reducida a las técnicas que han fallado."""
+    return {**entry, "techniques": list(errors), "errors": errors}
+
+
+def _finish_batch_method(client, work_path: Path, entry: dict, candidates: list[dict],
+                         failed: dict[str, str], dry_run: bool, stats: dict) -> str:
+    """Último intento individual (modo stream) para las técnicas que siguen fallando y
+    decisión del método. Sin ningún candidato registra llm_error, que se reintentará al
+    reanudar. Devuelve el estado final."""
+    if failed and REFACTOR_STREAM_FALLBACK:
+        candidates = candidates + generate_stream_candidates(
+            client, entry["project"], work_path, entry["rel_file"], entry["start_line"],
+            entry["base"], list(failed), stats, origin="stream_fallback")
     if not candidates:
-        return None
+        stats["llm_errors"] += 1
+        reason = " | ".join(dict.fromkeys(failed.values()))
+        log_decision(entry["project"], entry["rel_file"], entry["start_line"], "llm_error",
+                     signature=entry["signature"], base_cc=entry["base_cc"],
+                     base_cyclo=entry["base_cyclo"],
+                     reason=f"falló tras reintentos: {reason[:200]} (batch+stream)")
+        return "llm_error"
     return finalize_method(entry["project"], work_path, entry["rel_file"], entry["start_line"],
                            entry["signature"], entry["locate_sig"], entry["base_cc"],
                            entry["base_cyclo"], candidates, dry_run, stats)
 
 
-def _fallback_or_error(client, work_path: Path, entry: dict, dry_run: bool,
-                       stats: dict, reason: str) -> str:
-    """Aplica el fallback stream; si tampoco resuelve, registra llm_error (que se
-    reintentará al reanudar). Devuelve el estado final."""
-    if REFACTOR_STREAM_FALLBACK:
-        status = _stream_fallback(client, work_path, entry, dry_run, stats)
-        if status is not None:
-            return status
-    stats["llm_errors"] += 1
-    log_decision(entry["project"], entry["rel_file"], entry["start_line"], "llm_error",
-                 signature=entry["signature"], base_cc=entry["base_cc"],
-                 base_cyclo=entry["base_cyclo"], reason=f"{reason} (batch+stream)")
-    return "llm_error"
-
-
 def process_batch(client, work_path: Path, entries: list[dict], dry_run: bool,
                   stats: dict) -> list[str]:
-    """Procesa un lote: una llamada grande + reintentos de los fallidos; luego
+    """Procesa un lote: una llamada grande + reintentos de las técnicas fallidas; luego
     decide y aplica cada método con los criterios habituales."""
-    data, usage = _batch_call(client, entries, stats)
+    data = _batch_call(client, entries, stats)
 
     # Fallo total del lote (sin JSON válido): partir por la mitad y, en el caso
     # base (un único método), intentar el fallback stream.
@@ -1031,45 +1051,27 @@ def process_batch(client, work_path: Path, entries: list[dict], dry_run: bool,
             mid = len(entries) // 2
             return (process_batch(client, work_path, entries[:mid], dry_run, stats)
                     + process_batch(client, work_path, entries[mid:], dry_run, stats))
-        return [_fallback_or_error(client, work_path, e, dry_run, stats,
-                                   "el batch no respondió JSON válido (incl. en solitario)")
-                for e in entries]
+        entry = entries[0]
+        failed = dict.fromkeys(entry["techniques"],
+                               "el batch no respondió JSON válido (incl. en solitario)")
+        return [_finish_batch_method(client, work_path, entry, [], failed, dry_run, stats)]
 
-    # Tokens de la llamada inicial del lote: cada candidato del lote los repite, así
-    # que el total real de tokens se suma desde los eventos llm_call.
-    batch_tokens = (usage or {}).get("total_tokens", 0)
-
-    # Evaluación inicial: separar métodos OK de fallidos (con su error)
-    results = []    # (índice en entries, entry, candidates)
-    failed = []     # (índice en entries, entry, error)
+    # Evaluación inicial: candidatos de cada método y técnicas que hay que reintentar
     by_id = _group_refactors(data)
+    found: dict[int, list] = {}
+    failed: dict[int, dict] = {}
     for i, e in enumerate(entries):
-        cands, err = _evaluate_batch_method(work_path, e, by_id.get(i, []),
-                                            batch_tokens, stats)
-        if cands:
-            results.append((i, e, cands))
-        else:
-            failed.append((i, e, err))
+        found[i], errors = _evaluate_batch_method(work_path, e, by_id.get(i, []), stats)
+        if errors:
+            failed[i] = _only_failed(e, errors)
 
     # Reintentos dirigidos con feedback del error exacto
-    fixed, still_failed = _retry_batch(client, work_path, failed, batch_tokens,
-                                       stats, REFACTOR_BATCH_RETRIES)
-    results.extend(fixed)
+    failed = _retry_batch(client, work_path, failed, found, stats, REFACTOR_BATCH_RETRIES)
 
-    # Mismo orden de ejecución de siempre (primero los fallidos y luego los
-    # resueltos), pero devolviendo cada estado en la posición de su entrada.
-    statuses: dict[int, str] = {}
-    for i, e, err in still_failed:
-        statuses[i] = _fallback_or_error(client, work_path, e, dry_run, stats,
-                                         f"falló tras reintentos: {err[:200]}")
-
-    # Decidir y aplicar cada método con candidatos (mismo criterio que stream)
-    for i, e, candidates in results:
-        statuses[i] = finalize_method(e["project"], work_path, e["rel_file"],
-                                      e["start_line"], e["signature"], e["locate_sig"],
-                                      e["base_cc"], e["base_cyclo"], candidates,
-                                      dry_run, stats)
-    return [statuses[i] for i in range(len(entries))]
+    # Decidir y aplicar cada método (mismo criterio que stream)
+    return [_finish_batch_method(client, work_path, e, found[i],
+                                 failed[i]["errors"] if i in failed else {}, dry_run, stats)
+            for i, e in enumerate(entries)]
 
 
 def parse_args():
