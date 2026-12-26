@@ -38,7 +38,7 @@ import pandas as pd
 
 from lib import ast_analyzer as ast
 from lib import candidates as cand
-from lib import config, llm_client, progress_monitor, refactor_log, scoring, workspace
+from lib import build_tool, config, llm_client, progress_monitor, refactor_log, scoring, workspace
 from lib.refactor_log import CANDIDATE, DECISION, FILTER, LLM_CALL, RUN_CONFIG, TESTS
 
 _cfg = config.load()
@@ -587,32 +587,12 @@ def check_resume_config(resume_path: Path, config: dict, fresh_projects: set[str
 # Tests (cronometraje empírico por proyecto)
 # ---------------------------------------------------------------------------
 
-def detect_build_tool(project_path: Path) -> str | None:
-    if (project_path / "pom.xml").exists():
-        return "mvn"
-    if (project_path / "build.gradle").exists() or (project_path / "build.gradle.kts").exists():
-        return "gradle"
-    if (project_path / "build.xml").exists():
-        return "ant"
-    return None
-
-
-def run_tests_timed(project_path: Path) -> dict | None:
-    tool = detect_build_tool(project_path)
-    if tool is None:
-        return None
-    cmds = {"mvn": ["mvn", "-q", "test"], "gradle": ["gradle", "test"], "ant": ["ant", "test"]}
-    t0 = time.time()
-    try:
-        r = subprocess.run(cmds[tool], cwd=str(project_path), capture_output=True,
-                           text=True, timeout=1800)
-        return {
-            "tool": tool,
-            "wall_seconds": round(time.time() - t0, 1),
-            "success": r.returncode == 0,
-        }
-    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-        return {"tool": tool, "wall_seconds": None, "success": False, "error": str(e)}
+def run_tests_timed(tool: build_tool.BuildTool) -> dict:
+    build_tool.clear_test_reports(tool.root)
+    r = build_tool.run(tool.test_command(), tool.root, timeout=1800)
+    results = build_tool.read_test_reports(tool.root)
+    return {"tool": tool.name, "wall_seconds": round(r.seconds, 1),
+            "success": r.ok and all(results.values())}
 
 
 # ---------------------------------------------------------------------------
@@ -1203,11 +1183,10 @@ def _maybe_baseline_tests(project: str, work_path: Path, dry_run: bool) -> dict 
     """Baseline de la suite del proyecto antes de refactorizar (REFACTOR_RUN_TESTS)."""
     if RUN_TESTS not in ("auto", "always") or dry_run:
         return None
-    tool = detect_build_tool(work_path)
-    has_tests = (work_path / "src" / "test").exists() or (work_path / "test").exists()
-    if tool and (RUN_TESTS == "always" or has_tests):
+    tool = build_tool.detect(work_path)
+    if tool and (RUN_TESTS == "always" or build_tool.has_tests(work_path)):
         print(f"[tests] baseline {project} ...")
-        return run_tests_timed(work_path)
+        return run_tests_timed(tool)
     return None
 
 
@@ -1215,12 +1194,11 @@ def _run_after_tests(project: str, work_path: Path, baseline: dict | None) -> No
     """Repite la suite tras el pase del proyecto y registra los tiempos."""
     if baseline is None:
         return
-    after = run_tests_timed(work_path)
+    after = run_tests_timed(build_tool.detect(work_path))
     log_entry(TESTS, project=project,
               baseline_seconds=baseline.get("wall_seconds"),
               baseline_success=baseline.get("success"),
-              after_seconds=after.get("wall_seconds") if after else None,
-              after_success=after.get("success") if after else None)
+              after_seconds=after.get("wall_seconds"), after_success=after.get("success"))
     print(f"[tests] {project}: baseline={baseline} after={after}")
 
 

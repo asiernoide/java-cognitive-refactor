@@ -23,7 +23,7 @@ from lib import config
 
 # Autor de los commits del bucle, fijado por comando para no depender de la
 # configuración git de la máquina.
-_IDENTITY = ["-c", "user.name=tfm-refactor", "-c", "user.email=tfm@local"]
+IDENTITY = ["-c", "user.name=tfm-refactor", "-c", "user.email=tfm@local"]
 
 
 def _rmtree(path: Path) -> None:
@@ -50,7 +50,7 @@ def _git_init_and_initial_commit(repo: Path) -> None:
     subprocess.run(["git", "init"], cwd=str(repo), check=True)
     subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True)
     subprocess.run(
-        ["git", *_IDENTITY, "commit", "-m", "initial snapshot (sin historial previo)"],
+        ["git", *IDENTITY, "commit", "-m", "initial snapshot (sin historial previo)"],
         cwd=str(repo),
         check=True,
     )
@@ -94,7 +94,7 @@ def _copy_uncommitted_changes(proj: Path, dst: Path) -> None:
         return
     print(f"[AVISO] {proj.name} tiene {len(copied)} ficheros con cambios sin commitear; la copia "
           f"los incluye en un commit aparte")
-    subprocess.run(["git", *_IDENTITY, "commit", "--quiet", "-m",
+    subprocess.run(["git", *IDENTITY, "commit", "--quiet", "-m",
                     "snapshot: cambios sin commitear del proyecto escaneado"],
                    cwd=str(dst), check=True)
 
@@ -186,7 +186,7 @@ def git_commit(work_dir: str | Path, message: str, relative_file: str) -> None:
     no dependa de la configuración git global de la máquina.
     """
     rel = relative_file.replace("\\", "/")
-    subprocess.run(["git", *_IDENTITY, "commit", "-m", message, "--", rel],
+    subprocess.run(["git", *IDENTITY, "commit", "-m", message, "--", rel],
                    cwd=str(work_dir), check=True)
 
 
