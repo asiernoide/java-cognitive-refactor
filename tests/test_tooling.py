@@ -34,6 +34,26 @@ class ProjectDistributionTests(TempDirTestCase):
                 self.assertLessEqual(len(groups), workers)
                 self.assertTrue(all(groups))
 
+    def test_only_the_selected_projects_are_split(self):
+        first, third = self.PROJECTS[0], self.PROJECTS[2]   # con 2 workers caían en el mismo
+        self.assertEqual(parallel.project_groups(2, {first, third}), [[first], [third]])
+        self.assertEqual(parallel.project_groups(2, {"no existe"}), [])
+
+    def test_the_work_is_balanced_by_labelled_methods(self):
+        a, b, c, d = self.PROJECTS[:4]
+        weights = {a: 100, b: 90, c: 20, d: 5}
+        groups = parallel.project_groups(2, {a, b, c, d}, weights)
+        self.assertEqual(sorted(sum(weights[p] for p in g) for g in groups), [105, 110])
+
+    def test_the_work_of_a_project_are_its_methods_with_a_technique(self):
+        dataset = self.tmp / "classified.csv"
+        with mock.patch.object(parallel, "CLASSIFIED_DATASET", dataset):
+            self.assertEqual(parallel.labelled_methods(), {})
+            dataset.write_text("project,file,refactor_extract_method,refactor_lambda_map\n"
+                               "a,A.java,1,1\na,B.java,0,0\nb,C.java,0,1\na,D.java,1,0\n",
+                               encoding="utf-8")
+            self.assertEqual(parallel.labelled_methods(), {"a": 2, "b": 1})
+
 
 class MergeLogsTests(TempDirTestCase):
     def setUp(self):
@@ -81,6 +101,7 @@ class LauncherTests(TempDirTestCase):
             (self.tmp / "projects" / name).mkdir(parents=True)
         (self.tmp / "data").mkdir()
         for name, value in {"DATA": self.tmp / "data", "PROJECTS": self.tmp / "projects",
+                            "CLASSIFIED_DATASET": self.tmp / "classified.csv",
                             "MAIN_LOG": self.tmp / "data" / "refactor_log.jsonl"}.items():
             patcher = mock.patch.object(parallel, name, value)
             patcher.start()
