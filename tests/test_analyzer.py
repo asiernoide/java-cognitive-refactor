@@ -251,13 +251,26 @@ class LookupTests(TempDirTestCase):
         self.assertEqual(inner["cognitive_complexity"], 1)
         self.assertEqual(analyze(java, "Outer.m()")["cognitive_complexity"], 0)
 
-    @known_bug(19)
     def test_class_prefix_matches_the_whole_class_name(self):
         java = self.tmp / "Pair.java"
         java.write_text("class Pair {\n  class MyInner { int m() { return 1; } }\n"
                         "  class Inner { int m() { if (true) { return 2; } return 3; } }\n}\n",
                         encoding="utf-8")
-        self.assertEqual(analyze(java, "Inner.m()")["enclosing_class"], "Pair.Inner")
+        for anchor, found in {"Inner.m()": "Pair.Inner", "Pair.Inner.m()": "Pair.Inner",
+                              "MyInner.m()": "Pair.MyInner"}.items():
+            with self.subTest(anchor=anchor):
+                self.assertEqual(analyze(java, anchor)["enclosing_class"], found)
+        self.assertEqual(run_jar(java, "ner.m()").returncode, 2)
+
+    def test_varargs_are_part_of_the_signature(self):
+        java = self.tmp / "Args.java"
+        java.write_text("class Args {\n  int m(String a) { return 1; }\n"
+                        "  int m(String... a) { if (true) { return 2; } return 3; }\n}\n",
+                        encoding="utf-8")
+        for anchor, complexity in {"m(String)": 0, "m(String...)": 1, "m(String ...)": 1}.items():
+            with self.subTest(anchor=anchor):
+                self.assertEqual(analyze(java, anchor)["cognitive_complexity"], complexity)
+        self.assertEqual(analyze(java, 3)["method_signature"], "m(String...)")
 
     def test_exit_codes(self):
         bad = self.tmp / "Bad.java"

@@ -17,20 +17,12 @@ import com.github.javaparser.ast.expr.BinaryExpr;
 import com.github.javaparser.ast.expr.ConditionalExpr;
 import com.github.javaparser.ast.expr.Expression;
 import com.github.javaparser.ast.expr.FieldAccessExpr;
-import com.github.javaparser.ast.expr.LambdaExpr;
 import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
 import com.github.javaparser.ast.expr.SwitchExpr;
 import com.github.javaparser.ast.expr.ThisExpr;
 import com.github.javaparser.ast.expr.UnaryExpr;
-import com.github.javaparser.ast.stmt.ReturnStmt;
-import com.github.javaparser.ast.stmt.TryStmt;
-import com.github.javaparser.ast.stmt.SwitchStmt;
-import com.github.javaparser.ast.stmt.SwitchEntry;
-import com.github.javaparser.ast.stmt.ForStmt;
-import com.github.javaparser.ast.stmt.WhileStmt;
-import com.github.javaparser.ast.stmt.DoStmt;
 import com.github.javaparser.ast.body.Parameter;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -434,7 +426,7 @@ public class ASTAnalyzer {
         for (CallableDeclaration<?> c : collectCallables(cu)) {
             if (!c.getNameAsString().equals(parsed.methodName)) continue;
             if (!paramsMatch(c, parsed)) continue;
-            if (parsed.className != null && !enclosingClassPath(c).endsWith(parsed.className)) continue;
+            if (parsed.className != null && !isClass(enclosingClassPath(c), parsed.className)) continue;
             if (getBody(c).isEmpty()) continue; // solo métodos con cuerpo
             matches.add(c);
         }
@@ -470,11 +462,22 @@ public class ASTAnalyzer {
         boolean first = true;
         for (Parameter p : m.getParameters()) {
             if (!first) sb.append(',');
-            sb.append(p.getType().asString());
+            sb.append(typeOf(p));
             first = false;
         }
         sb.append(')');
         return sb.toString();
+    }
+
+    /** Tipo de un parámetro tal como se declara; los varargs, con sus puntos ("String..."). */
+    private static String typeOf(Parameter p) {
+        return p.getType().asString() + (p.isVarArgs() ? "..." : "");
+    }
+
+    /** true si `name` es la clase de `path` o sus últimos niveles: "Inner" y "Outer.Inner"
+     *  valen para "Outer.Inner", pero no para "Outer.MyInner". */
+    private static boolean isClass(String path, String name) {
+        return path.equals(name) || path.endsWith("." + name);
     }
 
     /** Ruta de la(s) clase(s) contenedora(s), p.ej. "Outer.Inner". */
@@ -496,7 +499,7 @@ public class ASTAnalyzer {
         List<Parameter> params = m.getParameters();
         if (params.size() != sig.paramTypes.size()) return false;
         for (int i = 0; i < params.size(); i++) {
-            if (!normalize(params.get(i).getType().asString()).equals(normalize(sig.paramTypes.get(i)))) {
+            if (!normalize(typeOf(params.get(i))).equals(normalize(sig.paramTypes.get(i)))) {
                 return false;
             }
         }
@@ -563,7 +566,7 @@ public class ASTAnalyzer {
      * CallableDeclaration no expone getBody() directamente en la API de JavaParser;
      * cada subclase lo declara por separado con tipo de retorno distinto.
      */
-    private static Optional<BlockStmt> getBody(CallableDeclaration<?> callable) {
+    static Optional<BlockStmt> getBody(CallableDeclaration<?> callable) {
         if (callable instanceof MethodDeclaration m)      return m.getBody();
         if (callable instanceof ConstructorDeclaration c) return Optional.of(c.getBody());
         return Optional.empty();

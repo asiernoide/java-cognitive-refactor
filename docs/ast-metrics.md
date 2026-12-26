@@ -31,8 +31,9 @@ De este modo, el conjunto de métodos detectados coincide con el que SonarQube r
 | `method_name` | string | Nombre del método analizado. |
 | `method_start_line` | int | Línea de inicio del método en el archivo fuente. |
 | `method_end_line` | int | Línea de fin del método en el archivo fuente. |
-| `method_signature` | string | Signatura `nombre(tipo1,tipo2)`, única dentro de una clase. Sirve para localizar el método por signatura (`java -jar ast-analyzer.jar <archivo> "nombre(tipos)"`), necesaria tras un refactor porque las líneas cambian. |
-| `enclosing_class` | string | Clase(s) contenedora(s) separadas por `.` (p.ej. `Outer.Inner`). Permite desambiguar firmas repetidas en distintas clases del mismo archivo (`java -jar ast-analyzer.jar <archivo> "Clase.nombre(tipos)"`). |
+| `file` | string | Solo en el modo `scan`: ruta del fichero relativa a la raíz del proyecto, con `/`. |
+| `method_signature` | string | Signatura `nombre(tipo1,tipo2)`, única dentro de una clase. Los tipos se escriben como en el código fuente (`String` y `java.lang.String` no coinciden) y los varargs, con sus puntos (`String...`). Sirve para localizar el método por signatura (`java -jar ast-analyzer.jar <archivo> "nombre(tipos)"`), necesaria tras un refactor porque las líneas cambian. |
+| `enclosing_class` | string | Clase(s) contenedora(s) separadas por `.` (p.ej. `Outer.Inner`). Permite desambiguar firmas repetidas en distintas clases del mismo archivo (`java -jar ast-analyzer.jar <archivo> "Clase.nombre(tipos)"`). Basta con los últimos niveles (`Inner` para `Outer.Inner`), pero con el nombre completo de cada clase. |
 
 ---
 
@@ -51,10 +52,11 @@ De este modo, el conjunto de métodos detectados coincide con el que SonarQube r
 
 | Métrica | Tipo | Descripción |
 |---|---|---|
+| `cognitive_complexity` | int | Complejidad cognitiva, como la regla `java:S3776` de SonarQube (ver [README](../README.md#complejidad-cognitiva-local)). |
 | `branch_count` | int | Número total de ramas en el método: cada `if`, cada `else`, cada `case` de un `switch` (sentencia o expresión) y cada `catch`. Indica la complejidad de flujo independientemente de su profundidad. |
 | `max_if_nesting` | int | Máxima profundidad alcanzada por `if` anidados dentro de otros `if`. Cuenta los `if` de cualquier bloque del método, también dentro de `case`, `catch`, `synchronized`, lambdas y clases anónimas. Un `else-if` en cadena plana no incrementa la profundidad. Valor 3 o superior suele indicar código difícil de seguir. |
 | `try_catch_count` | int | Número de bloques `try/catch` en el método. Cada bloque es una sección autocontenida candidata natural a **Extract Method**. Dos o más bloques `try/catch` son un indicador muy fuerte. |
-| `cyclomatic_complexity` | int | Complejidad ciclomática de McCabe: `1 + puntos de decisión`. Puntos de decisión: `if`, `while`, `do`, `for`, `foreach`, `case` (sin `default`), `catch`, ternario (`?:`) y cada operador `&&`/`\|` (cada operador cuenta 1, sin colapsar cadenas). Complementa a la CC: permite medir si un refactor reduce la complejidad cognitiva a costa de otras métricas. |
+| `cyclomatic_complexity` | int | Complejidad ciclomática de McCabe: `1 + puntos de decisión`. Puntos de decisión: `if`, `while`, `do`, `for`, `foreach`, `case` (sin `default`), `catch`, ternario (`?:`) y cada operador `&&` o `\|\|` (cada operador cuenta 1, sin colapsar cadenas). Complementa a la CC: permite medir si un refactor reduce la complejidad cognitiva a costa de otras métricas. |
 | `method_invocations` | int | Número de llamadas a métodos dentro del método (proxy de trabajo/allocaciones). Útil para comparar antes/después de un refactor. |
 | `switch_case_count` | int | Número total de etiquetas `case` en todos los `switch` del método, sean sentencias o expresiones. Un `switch` con 5+ casos sugiere **Extract Method** (cada caso a su propio método) o **Replace Conditional with Polymorphism**. |
 
@@ -100,18 +102,16 @@ Cada `for-each` cuenta como mucho en uno de los tres patrones (`map`, `filter_ma
 
 ---
 
-## Relación con las categorías de refactorización
+## Relación con las técnicas de refactorización
 
-Las métricas están diseñadas para alimentar las siguientes heurísticas de clasificación:
+El clasificador (`metrics_classifier.py`) solo usa estas métricas para recomendar técnicas. Las reglas y los umbrales están en [labeler-script.md](labeler-script.md).
 
-```
-Extract Method       →  loc, statement_count, parameter_count, return_count,
-                        try_catch_count, switch_case_count,
-                        nested_if_chains_with_else
+| Técnica | Métricas que usa |
+|---|---|
+| Extract Method | `loc`, `statement_count`, `branch_count`, `nested_if_chains_with_else`, `max_if_nesting`, `foreach_count` |
+| Colapsar `if` con `&&` | `nested_if_chains` |
+| Lambda Map | `map_candidate_loops` |
+| Lambda Filter + Map | `filter_map_candidate_loops` |
+| Lambda Reduce | `reduce_candidate_loops` |
 
-Colapsar ifs (&&)    →  max_if_nesting, nested_if_chains
-
-Usar streams/lambdas →  foreach_count, simple_foreach_count,
-                        map_candidate_loops, filter_map_candidate_loops,
-                        reduce_candidate_loops, loop_body_max_statements
-```
+`cognitive_complexity` decide qué métodos entran en el dataset. Con ella y `cyclomatic_complexity` se puntúan los refactors. Las demás (`parameter_count`, `return_count`, `try_catch_count`, `switch_case_count`, `method_invocations`, `simple_foreach_count`, `loop_body_max_statements`) son informativas.
