@@ -877,6 +877,36 @@ class SourceOfTruthTests(HarnessMixin, TempDirTestCase):
                 # se envía lo mismo que se va a medir y a sustituir: la versión de la copia
                 self.assertNotIn("// cambio local", self.source_sent(run))
 
+    def test_the_rest_of_the_file_does_not_change(self):
+        """Ni los saltos de línea ni la codificación ni los saltos de página."""
+        variants = {
+            "CRLF": lambda text: text.replace("\n", "\r\n").encode("utf-8"),
+            "ISO-8859-1": lambda text: text.encode("latin-1"),
+            "salto de página": lambda text: text.replace("\n    public", "\n\f    public", 1)
+                                                .encode("utf-8"),
+        }
+        for name, encode in variants.items():
+            for mode in ("stream", "batch"):
+                with self.subTest(variant=name, mode=mode):
+                    run = self.with_history(lambda call: TRIM_WITH_STREAMS.replace("trim)", "trim /*→*/)"),
+                                            {"trimAll": [MAP]})
+                    text = run.original.replace("/** Proyecto", "/** Año. Proyecto")
+                    run.project_file.write_bytes(encode(text))
+                    git(run.projects / PROJECT, "config", "core.autocrlf", "false")
+                    git(run.projects / PROJECT, "commit", "-qam", "variante")
+                    with mock.patch.dict("os.environ", {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0":
+                                                        "core.autocrlf", "GIT_CONFIG_VALUE_0": "false"}):
+                        run.run(mode=mode)
+                    self.assertEqual(run.status("trimAll"), ACCEPTED)
+                    added, deleted, _file = git(run.work_repo, "show", "--numstat", "--format=",
+                                                "HEAD").split()
+                    self.assertLessEqual(int(added), TRIM_WITH_STREAMS.count("\n") + 1)
+                    self.assertLessEqual(int(deleted), 7)   # las líneas de trimAll
+                    result = (run.work_repo / REL_FILE).read_bytes()
+                    self.assertIn("Año".encode("latin-1" if name == "ISO-8859-1" else "utf-8"), result)
+                    self.assertEqual(result.count(b"\r\n"), result.count(b"\n") if name == "CRLF" else 0)
+                    self.assertNotIn("\r", self.source_sent(run))
+
     def test_each_commit_only_touches_the_file_of_the_method(self):
         run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]})
         run.run("--dry-run")
