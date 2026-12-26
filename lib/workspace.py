@@ -1,7 +1,10 @@
 """
 Workspace de refactor: copias de trabajo de los proyectos en out/ (WORK_DIR).
 Cada proyecto se clona localmente; el refactor se aplica sobre la copia y
-projects/ queda intacto. Uso: ensure_workspace, git_restore, git_commit.
+projects/ queda intacto. Uso: ensure_workspace, clean_leftovers, git_restore, git_commit.
+
+La copia refleja el árbol de trabajo del proyecto, que es lo que escanea main.py, y no
+solo su último commit: los cambios sin commitear se añaden en un commit propio.
 
 Con `fresh=True` la copia se vuelve a crear desde projects/. Los refactors que tuviera
 no se pierden: quedan en una rama `previa/<fecha>` de la copia nueva.
@@ -57,11 +60,55 @@ def _git_init_and_initial_commit(repo: Path) -> None:
     )
 
 
+def _uncommitted_paths(proj: Path) -> list[str]:
+    """Ficheros cuyo contenido no está en el último commit del proyecto.
+
+    Incluye los .java ignorados por git (p. ej. código generado): el analizador también
+    los escanea.
+    """
+    out = subprocess.run(["git", "-C", str(proj), "status", "--porcelain", "-z",
+                          "--no-renames", "--untracked-files=all", "--ignored"],
+                         capture_output=True, check=True).stdout
+    entries = [os.fsdecode(e) for e in out.split(b"\0") if e]
+    return [e[3:] for e in entries if not e.startswith("!!") or e.endswith(".java")]
+
+
+def _copy_uncommitted_changes(proj: Path, dst: Path) -> None:
+    """Lleva a un clon los cambios sin commitear del proyecto, en un commit propio."""
+    copied = []
+    for rel in _uncommitted_paths(proj):
+        source, target = proj / rel, dst / rel
+        if source.is_dir():
+            print(f"[AVISO] {proj.name}: {rel} es un submódulo u otro repositorio git y no se "
+                  f"copia; sus métodos se registrarán como no_file")
+            continue
+        if source.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+        elif target.is_file():
+            target.unlink()
+        copied.append(rel)
+    if not copied:
+        return
+    # Por stdin: la lista puede no caber en la línea de comandos de Windows
+    subprocess.run(["git", "update-index", "--add", "--remove", "--replace", "-z", "--stdin"],
+                   cwd=str(dst), check=True, input=b"\0".join(map(os.fsencode, copied)))
+    staged = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=str(dst))
+    if staged.returncode == 0:
+        return
+    print(f"[AVISO] {proj.name} tiene {len(copied)} ficheros con cambios sin commitear; la copia "
+          f"los incluye en un commit aparte")
+    subprocess.run(["git", *_IDENTITY, "commit", "--quiet", "-m",
+                    "snapshot: cambios sin commitear del proyecto escaneado"],
+                   cwd=str(dst), check=True)
+
+
 def _create_copy(proj: Path, dst: Path) -> None:
     """Crea la copia de trabajo de un proyecto (clon local o copia literal + git init)."""
     if (proj / ".git").exists() and _has_commits(proj):
         print(f"Clonando {proj.name} -> {dst}")
         subprocess.run(["git", "clone", "--local", str(proj), str(dst)], check=True)
+        _copy_uncommitted_changes(proj, dst)
     else:
         print(f"[WARN] {proj.name} sin historial git; copia literal + git init")
         shutil.copytree(proj, dst)
@@ -135,14 +182,33 @@ def git_restore(work_dir: str | Path, relative_file: str) -> None:
     subprocess.run(["git", "restore", "--", rel], cwd=str(work_dir), check=True)
 
 
-def git_commit(work_dir: str | Path, message: str) -> None:
-    """Commitea todos los cambios de la copia de trabajo (commit local).
+def git_commit(work_dir: str | Path, message: str, relative_file: str) -> None:
+    """Commitea un fichero de la copia de trabajo, y nada más (commit local).
 
+    Lo que haya dejado la suite del proyecto (target/, informes...) no entra en el commit.
     La identidad se fija por comando (igual que en el commit inicial) para que
     no dependa de la configuración git global de la máquina.
     """
-    subprocess.run(["git", "add", "-A"], cwd=str(work_dir), check=True)
-    subprocess.run(["git", *_IDENTITY, "commit", "-m", message], cwd=str(work_dir), check=True)
+    rel = relative_file.replace("\\", "/")
+    subprocess.run(["git", *_IDENTITY, "commit", "-m", message, "--", rel],
+                   cwd=str(work_dir), check=True)
+
+
+def clean_leftovers(work_dir: str | Path) -> list[str]:
+    """Quita los restos de una ejecución interrumpida y devuelve qué había.
+
+    Restaura los ficheros modificados y borra los no rastreados. Los ignorados por git
+    se conservan (p. ej. target/, para no recompilar el proyecto).
+    """
+    if not (Path(work_dir) / ".git").exists():
+        raise FileNotFoundError(f"{work_dir} no es una copia de trabajo con git")
+    git = ["git", "-C", str(work_dir)]
+    status = subprocess.run([*git, "status", "--porcelain"], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", check=True).stdout.splitlines()
+    if status:
+        subprocess.run([*git, "restore", "--staged", "--worktree", "."], check=True)
+        subprocess.run([*git, "clean", "-fd", "--quiet"], check=True)
+    return status
 
 
 if __name__ == "__main__":

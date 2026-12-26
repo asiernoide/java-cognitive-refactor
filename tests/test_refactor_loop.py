@@ -23,8 +23,8 @@ import pandas as pd
 import refactor_loop as rl
 from lib import lambda_rescoring, refactor_log
 from tests.support import (FIXTURES, JAR, FakeLLMServer, Reply, TempDirTestCase,
-                           captured_output, commit_subjects, git, is_clean, known_bug, line_of,
-                           requires_git, requires_java, rmtree)
+                           captured_output, commit_subjects, git, init_repo, is_clean, known_bug,
+                           line_of, requires_git, requires_java, rmtree)
 
 REL_FILE = "src/main/java/com/example/Catalog.java"
 PROJECT = "proj"
@@ -722,6 +722,58 @@ class RunIsolationTests(HarnessMixin, TempDirTestCase):
         run.run("--fresh", "--dry-run")
         self.assertEqual(run.entries()[:len(before)], before)
         self.assertEqual(len(run.refactor_commits()), 1)
+
+
+@requires_java
+@requires_git
+class SourceOfTruthTests(HarnessMixin, TempDirTestCase):
+    """El código que se mide, el que recibe el LLM y el que se refactoriza es el mismo (#2)."""
+
+    def with_history(self, rewrite, labels):
+        run = self.harness(rewrite, labels)
+        init_repo(run.projects / PROJECT)
+        return run
+
+    def edit_project(self, run):
+        """Cambio local en trimAll que no altera sus líneas ni las de los demás métodos."""
+        edited = run.original.replace("result.add(value.trim());",
+                                      "result.add(value.trim()); // cambio local")
+        self.assertNotEqual(edited, run.original)
+        run.project_file.write_text(edited, encoding="utf-8")
+
+    def source_sent(self, run) -> str:
+        return run.server.requests[-1]["json"]["messages"][-1]["content"]
+
+    def test_uncommitted_changes_reach_the_copy_and_the_llm(self):
+        for mode in ("stream", "batch"):
+            with self.subTest(mode=mode):
+                run = self.with_history(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]})
+                self.edit_project(run)
+                run.run("--dry-run", mode=mode)
+                self.assertEqual(run.work_text(), run.project_file.read_text(encoding="utf-8"))
+                self.assertIn("// cambio local", self.source_sent(run))
+                self.assertNotIn("no es igual que en", run.output.getvalue())
+
+    def test_a_copy_older_than_the_project_gives_a_warning(self):
+        for mode in ("stream", "batch"):
+            with self.subTest(mode=mode):
+                run = self.with_history(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]})
+                run.run("--dry-run", mode=mode)
+                self.edit_project(run)
+                run.run("--dry-run", mode=mode)
+                self.assertIn("no es igual que en", run.output.getvalue())
+                # se envía lo mismo que se va a medir y a sustituir: la versión de la copia
+                self.assertNotIn("// cambio local", self.source_sent(run))
+
+    def test_each_commit_only_touches_the_file_of_the_method(self):
+        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]})
+        run.run("--dry-run")
+        with mock.patch.object(rl, "_maybe_baseline_tests",
+                               lambda project, path, dry: (path / "report.txt").write_text("x") and None):
+            run.run()
+        self.assertEqual(run.status("trimAll"), ACCEPTED)
+        self.assertEqual(git(run.work_repo, "show", "--name-only", "--format=", "HEAD").split(),
+                         [REL_FILE])
 
 
 @requires_java

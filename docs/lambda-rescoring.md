@@ -34,7 +34,7 @@ Un método no aceptado conserva su CC original; uno aceptado pasa a la CC del ca
 
 **Las bases son 1046 y 764.** El log y el dataset tienen que venir del mismo análisis, porque los métodos se identifican por proyecto, fichero y línea de inicio. Los logs de λ actuales se generaron con el dataset de 1046 métodos y las recomendaciones de `metrics_classifier.py` (764 elegibles). Los recuentos 989 y 678 pertenecen al análisis anterior (otro analizador y otro etiquetador) y no tienen candidatos con los que re-puntuar.
 
-En el log, la CC base de cada candidato es la que midió el bucle sobre la copia de trabajo. Coincide con la del dataset salvo en `doSaveJarDecompiled` de bytecode-viewer (31 en el dataset y 29 en el log). ΔCC se calcula con la del log, que es con la que se puntuó; la CC total «antes» usa la del dataset.
+En el log, la CC base de cada candidato es la que midió el bucle sobre la copia de trabajo. Coincide con la del dataset salvo en `doSaveJarDecompiled` de bytecode-viewer (31 en el dataset y 29 en el log), porque el proyecto tenía cambios sin commitear que entonces no llegaban a la copia. ΔCC se calcula con la del log, que es con la que se puntuó; la CC total «antes» usa la del dataset.
 
 ## Empates
 
