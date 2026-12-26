@@ -8,12 +8,10 @@ métodos del fichero antes y después de insertarlo, así que da igual si los m�
 nuevos llegan en `new_methods` o dentro del propio código del método principal.
 """
 
-import sys
 from collections import Counter
-from pathlib import Path
 
 from lib import ast_analyzer as ast
-from lib import java_source
+from lib.java_source import JavaFile, looks_like_java_method
 
 METRICS = {"cc": "cognitive_complexity", "cyclo": "cyclomatic_complexity",
            "loc": "loc", "invocations": "method_invocations"}
@@ -32,15 +30,6 @@ def find_method(methods: list[dict], target: tuple[str, str]) -> dict | None:
     """El método con esa identidad, o None si no está o no es único."""
     found = [m for m in methods if method_id(m) == target]
     return found[0] if len(found) == 1 else None
-
-
-def methods_of(full_path: Path) -> list[dict]:
-    """Métricas y líneas ACTUALES de los métodos del fichero (vacío si no se puede leer)."""
-    try:
-        return ast.analyze_all_methods(str(full_path))
-    except ast.AnalyzerError as e:
-        print(f"  [WARN] {full_path}: {e}", file=sys.stderr)
-        return []
 
 
 def _name(identity: tuple[str, str]) -> str:
@@ -87,31 +76,30 @@ def measure(before: list[dict], after: list[dict], target: tuple[str, str],
     return result
 
 
-def evaluate(full_path: Path, target: tuple[str, str], main_code: str,
-             new_methods: list[str]) -> dict:
-    """Mide el fichero con el candidato insertado, sin modificarlo. Lanza InvalidCandidate si
-    el candidato no vale.
+def insert(file: JavaFile, target: tuple[str, str], main_code: str,
+           new_methods: list[str]) -> tuple[JavaFile, dict]:
+    """El fichero con el candidato insertado y sus métricas. No escribe nada.
 
     La CC y la ciclomática son el TOTAL del código que añade: el método principal más todos
     los métodos nuevos, con cualquier técnica. Así, mover la complejidad a otro método no
-    cuenta como reducirla.
+    cuenta como reducirla. Lanza InvalidCandidate si el candidato no vale.
     """
     if not isinstance(main_code, str) or not isinstance(new_methods, list) \
             or not all(isinstance(m, str) for m in new_methods):
         raise InvalidCandidate("la respuesta del LLM no tiene el formato pedido")
-    if not java_source.looks_like_java_method(main_code):
+    if not looks_like_java_method(main_code):
         raise InvalidCandidate("salida del LLM vacía o demasiado corta")
 
-    before = methods_of(full_path)
+    try:
+        before = ast.analyze_source(file.text)
+    except ast.AnalyzerError as e:
+        raise InvalidCandidate(f"no se puede leer el fichero de la copia de trabajo: {e}") from e
     current = find_method(before, target)
     if current is None:
         raise InvalidCandidate("no se encuentra el método en la copia de trabajo")
-    changed = java_source.with_candidate(full_path, current, main_code, new_methods)
-    if changed is None:
-        raise InvalidCandidate("no se pudo insertar el candidato en el fichero")
-    content, encoding = changed
+    changed = file.with_candidate(current, main_code, new_methods)
     try:
-        after = ast.analyze_source(content.decode(encoding))
+        after = ast.analyze_source(changed.text)
     except ast.AnalyzerError as e:
         raise InvalidCandidate(f"no parsea: {e}") from e
-    return measure(before, after, target, declared_helpers=len(new_methods))
+    return changed, measure(before, after, target, declared_helpers=len(new_methods))

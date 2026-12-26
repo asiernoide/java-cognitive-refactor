@@ -23,18 +23,22 @@ Uso:
 """
 
 import argparse
+import os
 import sys
-from collections import Counter
+import threading
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
 
 from lib import ast_analyzer as ast
-from lib import (build_tool, candidates, config, java_source, llm_client, progress_monitor,
+from lib import (build_tool, candidates, config, llm_client, progress_monitor,
                  refactor_log, run_log, scoring, workspace)
 from lib.candidates import InvalidCandidate
 from lib.generation import BatchCalls, Method, Request, SingleCalls
+from lib.java_source import JavaFile
 from lib.progress import Progress
 from lib.refactor_log import CANDIDATE, FILTER, RUN_CONFIG, TESTS
 from lib.techniques import TARGETS
@@ -92,14 +96,14 @@ def prepare(cfg: config.Config, project: str, work_path: Path, row) -> Method:
     if base is None:
         raise NotPrepared("not_found", f"método no localizado en la copia: {signature}")
 
-    source = java_source.extract_source(full_path, base)
+    file = JavaFile.read(full_path)
     # Distinto si el proyecto ha cambiado desde que se creó la copia o si la copia ya tiene
     # refactorizado ese método. Los finales de línea no cuentan.
-    if java_source.extract_source(original_path, original).splitlines() != source.splitlines():
+    if JavaFile.read(original_path).source_of(original) != file.source_of(base):
         print(f"[AVISO] {full_path}: {signature} no es igual que en {original_path}; se "
               f"refactoriza la versión de la copia. Usa --fresh o --run-id para partir de "
               f"copias nuevas.")
-    return Method(project, work_path, rel_file, start_line, techniques, base, source)
+    return Method(project, work_path, rel_file, start_line, techniques, base, file)
 
 
 # ---------------------------------------------------------------------------
@@ -113,25 +117,30 @@ class Loop:
         self.cfg = cfg
         self.log = log
         self.stats = Counter()
+        self._stats_lock = threading.Lock()
         self.generator = (BatchCalls if cfg.mode == "batch" else SingleCalls)(client, cfg, log)
         # Último intento individual de lo que un lote no consigue
         self.fallback = SingleCalls(client, cfg, log, origin="stream_fallback") \
             if cfg.mode == "batch" and cfg.stream_fallback else None
 
-    def process(self, methods: list[Method]) -> list[str]:
-        """Procesa un grupo de métodos y devuelve el estado final de cada uno."""
+    def generate(self, methods: list[Method]) -> list[Outcome]:
+        """Pide y mide los refactors de un grupo de métodos.
+
+        No depende de lo que se haya aplicado a otros métodos ni toca la copia de trabajo,
+        así que varios grupos se pueden generar a la vez en hilos distintos.
+        """
         outcomes = [Outcome(m) for m in methods]
         rejected = self._round(self.generator, outcomes, {i: Request(m, m.techniques)
                                                           for i, m in enumerate(methods)})
         for _ in range(self.cfg.retries):
             if not rejected:
                 break
-            self.stats["reintentos"] += 1
+            self._count("reintentos")
             rejected = self._round(self.generator, outcomes, rejected)
         if self.fallback:
             self._round(self.fallback, outcomes, {i: Request(o.method, tuple(o.failed))
                                                   for i, o in enumerate(outcomes) if o.failed})
-        return [self._decide(o) for o in outcomes]
+        return outcomes
 
     def _round(self, generator, outcomes: list[Outcome], requests: dict[int, Request]) -> dict[int, Request]:
         """Pide al LLM lo que falta y lo evalúa. Actualiza `outcomes` y devuelve lo que se
@@ -162,11 +171,10 @@ class Loop:
             if p.technique not in request.techniques:
                 self.log.rejected(**entry, reason=f"técnica '{p.technique}' no permitida")
                 continue
-            self.stats["candidatos"] += 1
+            self._count("candidatos")
             try:
-                measured = candidates.evaluate(method.work_path / method.file,
-                                               candidates.method_id(method.base),
-                                               p.main_method, p.new_methods)
+                _file, measured = candidates.insert(method.original, candidates.method_id(method.base),
+                                                    p.main_method, p.new_methods)
             except InvalidCandidate as e:
                 errors[p.technique] = str(e)
                 self.log.rejected(**entry, reason=str(e))
@@ -189,12 +197,34 @@ class Loop:
         status, fields = self._choose(outcome)
         self.log.decision(**method.where, status=status, base_cc=method.cc,
                           base_cyclo=method.cyclo, **fields)
-        self.stats[status] += 1
+        self._count(status)
         return status
+
+    def _drop_outdated(self, outcome: Outcome) -> None:
+        """Descarta los candidatos que ya no se pueden aplicar.
+
+        Se midieron con el fichero de partida. Si después se ha refactorizado otro método del
+        mismo fichero, puede haber añadido, por ejemplo, un método con el mismo nombre.
+        """
+        method = outcome.method
+        current = JavaFile.read(method.work_path / method.file)
+        if current == method.original:
+            return
+        valid = []
+        for c in outcome.candidates:
+            try:
+                candidates.insert(current, candidates.method_id(method.base), c["code"], c["new_methods"])
+                valid.append(c)
+            except InvalidCandidate as e:
+                outcome.failed[c["technique"]] = str(e)
+                self.log.rejected(**method.where, technique=c["technique"], origin=c["origin"],
+                                  reason=f"tras refactorizar otro método del fichero: {e}")
+        outcome.candidates = valid
 
     def _choose(self, outcome: Outcome) -> tuple[str, dict]:
         """Estado final del método y los demás campos de su decisión."""
         method = outcome.method
+        self._drop_outdated(outcome)
         if not outcome.candidates:
             reasons = " | ".join(dict.fromkeys(outcome.failed.values()))[:300]
             if not outcome.answered:
@@ -256,17 +286,15 @@ class Loop:
                            valid=True, kept=(c is applied))
 
     def _apply(self, method: Method, best: dict) -> bool:
-        """Aplica el candidato elegido y lo commitea (en un dry-run, lo deshace)."""
+        """Escribe el candidato elegido y lo commitea (en un dry-run, solo comprueba que se puede)."""
         full_path = method.work_path / method.file
-        # Las líneas pueden haber cambiado con los refactors de otros métodos del fichero
-        current = candidates.find_method(candidates.methods_of(full_path),
-                                         candidates.method_id(method.base))
-        if current is None or not java_source.apply_candidate(full_path, current, best["code"],
-                                                              best["new_methods"]):
+        try:
+            changed, _measured = candidates.insert(JavaFile.read(full_path), candidates.method_id(method.base),
+                                                   best["code"], best["new_methods"])
+        except InvalidCandidate:
             return False
-        if self.log.dry_run:
-            workspace.git_restore(method.work_path, method.file)
-        else:
+        if not self.log.dry_run:
+            changed.write(full_path)
             workspace.git_commit(
                 method.work_path,
                 f"refactor: {best['technique'].removeprefix('refactor_')} CC {method.cc}->{best['cc']} "
@@ -278,7 +306,7 @@ class Loop:
     def run_project(self, project: str, work_path: Path, rows: list, progress: Progress) -> None:
         """Prepara los métodos pendientes de un proyecto, los agrupa y los procesa."""
         baseline = self._baseline_tests(project, work_path)
-        group = []
+        groups = []
         for row in rows:
             try:
                 method = prepare(self.cfg, project, work_path, row)
@@ -286,20 +314,22 @@ class Loop:
                 self.log.decision(project=project, file=str(row["file"]),
                                   start_line=int(row["method_start_line"]), status=e.status,
                                   **({"reason": e.reason} if e.reason else {}))
-                self.stats[e.status] += 1
+                self._count(e.status)
                 progress.update(e.status)
                 continue
-            if group and not self.generator.fits([*group, method]):
-                self._run_group(group, progress)
-                group = []
-            group.append(method)
-        if group:
-            self._run_group(group, progress)
+            if groups and self.generator.fits([*groups[-1], method]):
+                groups[-1].append(method)
+            else:
+                groups.append([method])
+        # Se decide siempre en el orden del dataset, sea cual sea el orden de las respuestas
+        for outcomes in in_order(self.generate, groups, self.cfg.llm_concurrency):
+            for outcome in outcomes:
+                progress.update(self._decide(outcome), labeled=True)
         self._tests_after(project, work_path, baseline)
 
-    def _run_group(self, group: list[Method], progress: Progress) -> None:
-        for status in self.process(group):
-            progress.update(status, labeled=True)
+    def _count(self, name: str) -> None:
+        with self._stats_lock:
+            self.stats[name] += 1
 
     # --- Suite del proyecto (REFACTOR_RUN_TESTS) -----------------------------
 
@@ -322,6 +352,28 @@ class Loop:
                        baseline_seconds=baseline["wall_seconds"], baseline_success=baseline["success"],
                        after_seconds=after["wall_seconds"], after_success=after["success"])
         print(f"[tests] {project}: baseline={baseline} after={after}")
+
+
+def in_order(function, items: list, concurrency: int):
+    """`function(item)` de cada elemento, en su orden, con `concurrency` llamadas a la vez.
+
+    No se adelanta más de tres veces `concurrency` al primer resultado pendiente, para no
+    perder mucho trabajo si se interrumpe la ejecución.
+    """
+    if concurrency == 1:
+        yield from map(function, items)
+        return
+    executor = ThreadPoolExecutor(concurrency)
+    pending = deque()
+    try:
+        for item in items:
+            pending.append(executor.submit(function, item))
+            if len(pending) == 3 * concurrency:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def run_tests_timed(tool: build_tool.BuildTool) -> dict:
@@ -431,7 +483,7 @@ def main():
     print(f"  WORK_DIR={work_dir} CC_THRESHOLD={cfg.cc_threshold} "
           f"CYCLO_PENALTY={cfg.cyclo_penalty} MAX_CYCLO_DELTA_PCT={cfg.max_cyclo_delta_pct} "
           f"SEED={cfg.seed} REFACTOR_MAX_TOKENS={cfg.max_tokens} RUN_TESTS={cfg.run_tests}")
-    print(f"  MODO={cfg.mode}"
+    print(f"  MODO={cfg.mode} LLM_CONCURRENCY={cfg.llm_concurrency}"
           + (f" BATCH_MAX_TOKENS={cfg.batch_max_tokens}" if cfg.mode == "batch" else ""))
     print(f"  LLM: {client.base_url}  model={client.model}  "
           f"reasoning_effort={client.reasoning_effort}")
@@ -483,4 +535,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # Sin esperar a las peticiones al LLM que sigan abiertas en otros hilos
+        print("\nInterrumpido. Para continuar, vuelve a ejecutar el mismo comando.", flush=True)
+        os._exit(130)

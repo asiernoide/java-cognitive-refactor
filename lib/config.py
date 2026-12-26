@@ -40,6 +40,13 @@ def _flag(value: str) -> bool:
     raise ValueError("se espera 1 o 0")
 
 
+def _positive(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise ValueError("se espera un número mayor que 0")
+    return number
+
+
 def _one_of(*options: str):
     def convert(value: str) -> str:
         if value not in options:
@@ -80,6 +87,9 @@ class Config:
     mode: str = _setting(
         "REFACTOR_MODE", "batch", "`batch` (varios métodos por petición) o `stream` (una petición "
         "por método y técnica)", _one_of("batch", "stream"))
+    llm_concurrency: int = _setting(
+        "REFACTOR_LLM_CONCURRENCY", "1", "Peticiones simultáneas al LLM dentro de un proyecto (con "
+        "`run_parallel.py`, por worker)", _positive)
     max_tokens: int = _setting(
         "REFACTOR_MAX_TOKENS", "300000", "Límite de tokens de salida de una petición individual", int)
     stream_timeout: int = _setting(
@@ -147,7 +157,7 @@ def load(env: dict | None = None) -> Config:
         try:
             values[f.name] = setting["convert"](raw)
         except ValueError as e:
-            detail = "se espera un número" if setting["convert"] in (int, float) else e
+            detail = "se espera un número" if str(e).startswith(("invalid literal", "could not convert")) else e
             raise ConfigError(f"{setting['env']}={raw!r} no es válido: {detail}") from None
     return Config(**values)
 

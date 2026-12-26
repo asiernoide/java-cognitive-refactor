@@ -11,8 +11,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from lib import java_source, prompts
+from lib import prompts
 from lib.config import Config
+from lib.java_source import JavaFile, clean_code
 from lib.llm_client import LLMError
 from lib.refactor_log import LLM_CALL
 from lib.run_log import RunLog
@@ -31,7 +32,11 @@ class Method:
     start_line: int        # en el proyecto original: identifica el método en el log
     techniques: tuple[str, ...]
     base: dict             # métricas y firma en la copia
-    source: str
+    original: JavaFile     # el fichero de la copia antes de este pase
+
+    @property
+    def source(self) -> str:
+        return self.original.source_of(self.base)
 
     @property
     def cc(self) -> int:
@@ -137,7 +142,7 @@ class SingleCalls:
         if isinstance(answer, dict):
             return Proposal(technique, answer.get("main_method") or "", answer.get("new_methods") or [],
                             origin, tokens)
-        return Proposal(technique, java_source.clean_code(answer), [], origin, tokens)
+        return Proposal(technique, clean_code(answer), [], origin, tokens)
 
 
 class BatchCalls:

@@ -21,7 +21,7 @@ Desde el esquema **v2** cada entrada declara qué es (`event`) y con qué versi�
 
 Primera línea que escribe cada ejecución (también cada worker de `run_parallel.py`). Guarda lo necesario para saber cómo se generó el log:
 
-`run_id`, `cyclo_penalty` (λ), `max_cyclo_delta_pct`, `cc_threshold`, `seed`, `mode` (`stream`/`batch`), `model`, `temperature`, `reasoning_effort`, `max_tokens`, `retries` (reintentos de cada técnica), `batch_max_tokens`, `batch_max_methods` y `stream_fallback` (solo en batch), `projects`, `limit`, `dry_run`, `git_commit` y `git_dirty` (commit del bucle y si tenía cambios sin commitear).
+`run_id`, `cyclo_penalty` (λ), `max_cyclo_delta_pct`, `cc_threshold`, `seed`, `mode` (`stream`/`batch`), `model`, `temperature`, `reasoning_effort`, `max_tokens`, `llm_concurrency` (peticiones simultáneas), `retries` (reintentos de cada técnica), `batch_max_tokens`, `batch_max_methods` y `stream_fallback` (solo en batch), `projects`, `limit`, `dry_run`, `git_commit` y `git_dirty` (commit del bucle y si tenía cambios sin commitear).
 
 Al reanudar, el bucle compara su configuración con la última cabecera del log. Si cambia λ, `max_cyclo_delta_pct`, la semilla, el modo, el modelo, la temperatura o `reasoning_effort`, se detiene (salvo con `--force-resume`). Si solo cambia el commit, avisa. Las cabeceras de un `--dry-run` no cuentan.
 

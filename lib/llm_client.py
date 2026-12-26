@@ -5,6 +5,7 @@ vale para OpenAI, OpenRouter, Ollama, etc.). Config vía variables de entorno LL
 """
 
 import json
+import threading
 import time
 import uuid
 from email.utils import parsedate_to_datetime
@@ -66,6 +67,7 @@ class LLMClient:
                  max_tokens=None, timeout=None, reasoning_effort=None, cfg=None):
         self._cfg = cfg = cfg or config.load()
         self._session_id = None
+        self._session_lock = threading.Lock()
         self.base_url = (base_url or cfg.llm_base_url).rstrip("/")
         self.api_key = cfg.llm_api_key if api_key is None else api_key
         self.model = model or cfg.llm_model
@@ -81,8 +83,9 @@ class LLMClient:
     @property
     def session_id(self) -> str:
         """Se crea al hacer la primera petición, no al importar el módulo."""
-        if self._session_id is None:
-            self._session_id = _load_session_id(self._cfg)
+        with self._session_lock:
+            if self._session_id is None:
+                self._session_id = _load_session_id(self._cfg)
         return self._session_id
 
     @property
