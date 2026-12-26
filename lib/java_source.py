@@ -1,5 +1,6 @@
 """Lectura y edición de ficheros Java: conserva la codificación y los saltos de línea."""
 
+import codecs
 import io
 import re
 from pathlib import Path
@@ -19,10 +20,13 @@ def read_lines(path: Path) -> tuple[list[str], str]:
     return list(io.StringIO(text, newline="")), encoding
 
 
-def write_lines(path: Path, lines: list[str], encoding: str) -> None:
-    """Escribe las líneas tal cual. Un carácter que no existe en la codificación del fichero
-    se escribe como escape Unicode de Java."""
-    path.write_bytes("".join(lines).encode(encoding, "backslashreplace"))
+def _java_escape(error: UnicodeError) -> tuple[str, int]:
+    r"""Escape Unicode de Java (\uXXXX) de lo que no existe en la codificación del fichero."""
+    units = error.object[error.start:error.end].encode("utf-16-be", "surrogatepass").hex()
+    return "".join(f"\\u{units[i:i + 4]}" for i in range(0, len(units), 4)), error.end
+
+
+codecs.register_error("java-escape", _java_escape)
 
 
 def line_ending(line: str) -> str:
@@ -61,13 +65,17 @@ def reindent(code: str, base_indent: str) -> list[str]:
     return out
 
 
-def apply_candidate(full_path: Path, base: dict, main_code: str, new_methods: list[str]) -> bool:
-    """Reemplaza el método original por main_code e inserta new_methods (si hay)
-    justo después del método, dentro de la clase. Devuelve True si se aplicó."""
+def with_candidate(full_path: Path, base: dict, main_code: str,
+                   new_methods: list[str]) -> tuple[bytes, str] | None:
+    """Contenido del fichero, y su codificación, con main_code en lugar del método original
+    y new_methods (si hay) justo después, dentro de la clase. No escribe nada.
+
+    None si las líneas de `base` no están en el fichero.
+    """
     start, end = base["method_start_line"], base["method_end_line"]
     lines, encoding = read_lines(full_path)
     if start < 1 or end > len(lines):
-        return False
+        return None
     eol = line_ending(lines[start - 1])
     base_indent = re.match(r"^[ \t]*", lines[start - 1]).group(0)
     block = reindent(main_code, base_indent)
@@ -79,7 +87,15 @@ def apply_candidate(full_path: Path, base: dict, main_code: str, new_methods: li
         replacement.extend(l + eol for l in nm_block)
 
     lines[start - 1:end] = replacement
-    write_lines(full_path, lines, encoding)
+    return "".join(lines).encode(encoding, "java-escape"), encoding
+
+
+def apply_candidate(full_path: Path, base: dict, main_code: str, new_methods: list[str]) -> bool:
+    """Escribe en el fichero el resultado de `with_candidate`. Devuelve True si se aplicó."""
+    changed = with_candidate(full_path, base, main_code, new_methods)
+    if changed is None:
+        return False
+    full_path.write_bytes(changed[0])
     return True
 
 

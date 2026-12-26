@@ -5,13 +5,16 @@ analyze_method y analyze_method_by_signature devuelven None si no hay resultado 
 avisan por stderr). El resto lanza AnalyzerError con el motivo.
 """
 
-import hashlib
+import atexit
+import contextlib
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
-from collections import OrderedDict
+import threading
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -47,8 +50,8 @@ def _first_error_line(stderr: str, max_len: int = 400) -> str:
     return stderr.strip()[:max_len]
 
 
-def _run_analyzer(args: list[str], timeout: int = FILE_TIMEOUT):
-    """Ejecuta el JAR del analizador y devuelve el JSON que escribe."""
+def _run_analyzer(args: list[str], timeout: int):
+    """Ejecuta el JAR del analizador una vez y devuelve el JSON que escribe."""
     try:
         result = subprocess.run(["java", "-jar", JAVA_ANALYZER_JAR, *args],
                                 capture_output=True, text=True, timeout=timeout)
@@ -66,10 +69,99 @@ def _run_analyzer(args: list[str], timeout: int = FILE_TIMEOUT):
         raise AnalyzerError(f"JSON inválido del analizador: {e}") from None
 
 
+class _Server:
+    """Proceso del analizador en modo `serve`, que atiende todas las mediciones.
+
+    Arrancar una JVM cuesta mucho más que medir un fichero. Se inicia con la primera
+    petición y, si se cierra o se queda colgado, se arranca otro. Se puede usar desde
+    varios hilos: atiende las peticiones de una en una.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._process = None
+        self._jar = None
+        self._answers = None
+        self._stderr = None
+
+    def ask(self, request: dict, timeout: int = FILE_TIMEOUT):
+        """Resultado de una petición; lanza AnalyzerError si el analizador da un error."""
+        line = json.dumps(request)
+        with self._lock:
+            answer = self._send(line, timeout) or self._send(line, timeout)  # por si se había cerrado
+            if answer is None:
+                detail = " ".join(self._stderr).strip()[:400]
+                raise AnalyzerError(f"el analizador se cierra sin responder{': ' + detail if detail else ''}. "
+                                    f"Si {JAVA_ANALYZER_JAR} es de una versión anterior, vuelve a compilarlo")
+        if "error" in answer:
+            raise AnalyzerError(_first_error_line(answer["error"]))
+        return answer["result"]
+
+    def _send(self, line: str, timeout: int) -> dict | None:
+        """Respuesta del proceso, o None si se ha cerrado."""
+        if self._process is None or self._process.poll() is not None or self._jar != JAVA_ANALYZER_JAR:
+            self._start()
+        try:
+            self._process.stdin.write(line + "\n")
+            self._process.stdin.flush()
+            answer = self._answers.get(timeout=timeout)
+        except OSError:
+            answer = None
+        except queue.Empty:
+            self.stop()
+            raise AnalyzerError(f"el analizador no ha terminado en {timeout} s") from None
+        if answer is None:
+            self.stop()
+            return None
+        return json.loads(answer)
+
+    def _start(self) -> None:
+        self.stop()
+        check_requirements()
+        self._jar = JAVA_ANALYZER_JAR
+        self._process = subprocess.Popen(
+            ["java", "-jar", self._jar, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        self._answers = queue.Queue()
+        self._stderr = deque(maxlen=20)
+        # Un hilo por salida: así hay tiempo máximo de espera también en Windows
+        threading.Thread(target=_read_answers, args=(self._process.stdout, self._answers), daemon=True).start()
+        threading.Thread(target=_keep_stderr, args=(self._process.stderr, self._stderr), daemon=True).start()
+
+    def stop(self) -> None:
+        """Cierra el proceso, si está en marcha."""
+        process, self._process = self._process, None
+        if process is None:
+            return
+        with contextlib.suppress(OSError):
+            process.stdin.close()  # sin entrada, el servidor termina
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def _read_answers(stream, answers: queue.Queue) -> None:
+    with stream:
+        for line in stream:
+            answers.put(line)
+    answers.put(None)
+
+
+def _keep_stderr(stream, lines: deque) -> None:
+    with stream:
+        lines.extend(stream)
+
+
+_server = _Server()
+atexit.register(_server.stop)
+
+
 def _analyze_file(file_path: str, anchor: str) -> dict | list:
     if not os.path.isfile(file_path):
         raise AnalyzerError(f"no existe el fichero {file_path}")
-    return _run_analyzer([file_path, anchor])
+    return _server.ask({"file": os.path.abspath(file_path), "anchor": anchor})
 
 
 def _analyze_or_warn(file_path: str, anchor: str, context: str) -> dict | None:
@@ -90,28 +182,18 @@ def analyze_method_by_signature(file_path: str, signature: str) -> dict | None:
     return _analyze_or_warn(file_path, signature, f"{file_path} por signatura {signature}")
 
 
-# Métodos de los últimos ficheros analizados, por contenido: los candidatos de un método
-# comparten el mismo fichero de partida y no hace falta otra JVM para volver a medirlo.
-_methods_by_content: "OrderedDict[bytes, list[dict]]" = OrderedDict()
-_METHODS_CACHE_SIZE = 32
-
-
 def analyze_all_methods(file_path: str) -> list[dict]:
     """Métricas de todos los métodos con cuerpo de un fichero (AnalyzerError si no parsea).
 
     No incluye los métodos de clases anónimas o locales: su complejidad ya cuenta en
     el método que los contiene.
     """
-    path = Path(file_path)
-    key = hashlib.sha256(path.read_bytes()).digest() if path.is_file() else None
-    if key in _methods_by_content:
-        _methods_by_content.move_to_end(key)
-        return _methods_by_content[key]
-    methods = _analyze_file(file_path, "--all")
-    _methods_by_content[key] = methods
-    while len(_methods_by_content) > _METHODS_CACHE_SIZE:
-        _methods_by_content.popitem(last=False)
-    return methods
+    return _analyze_file(file_path, "--all")
+
+
+def analyze_source(source: str) -> list[dict]:
+    """Como `analyze_all_methods`, con el código en memoria."""
+    return _server.ask({"source": source, "anchor": "--all"})
 
 
 @dataclass

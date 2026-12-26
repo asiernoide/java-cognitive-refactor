@@ -10,6 +10,7 @@ Con `fresh=True` la copia se vuelve a crear desde projects/. Los refactors que t
 no se pierden: quedan en una rama `previa/<fecha>` de la copia nueva.
 """
 
+import itertools
 import os
 import shutil
 import stat
@@ -118,6 +119,15 @@ def _has_refactors(repo: Path) -> bool:
     return bool(r.stdout.strip())
 
 
+def _free_branch(repo: Path, name: str) -> str:
+    """`name`, o `name-2`, `name-3`... si ya existe (dos --fresh en el mismo segundo)."""
+    r = subprocess.run(["git", "-C", str(repo), "for-each-ref", "--format=%(refname:short)",
+                        "refs/heads/previa/"], capture_output=True, text=True, check=True)
+    taken = r.stdout.split()
+    candidates = itertools.chain([name], (f"{name}-{i}" for i in itertools.count(2)))
+    return next(c for c in candidates if c not in taken)
+
+
 def _recreate_copy(proj: Path, dst: Path) -> None:
     """Vuelve a crear la copia desde el proyecto y conserva sus refactors en una rama."""
     old = dst.with_name(f"{dst.name}.anterior")
@@ -128,7 +138,7 @@ def _recreate_copy(proj: Path, dst: Path) -> None:
     if _has_commits(old):
         refs = ["+refs/heads/previa/*:refs/heads/previa/*"]
         if _has_refactors(old):
-            branch = f"previa/{time.strftime('%Y%m%d-%H%M%S')}"
+            branch = _free_branch(old, f"previa/{time.strftime('%Y%m%d-%H%M%S')}")
             refs.append(f"+HEAD:refs/heads/{branch}")
             print(f"[fresh] {proj.name}: los refactors anteriores quedan en la rama {branch}")
         subprocess.run(["git", "-C", str(dst), "fetch", "--quiet", "--no-tags",

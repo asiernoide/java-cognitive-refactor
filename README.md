@@ -260,7 +260,12 @@ java -jar ast-analyzer/ast-analyzer.jar <archivo.java> "MiClase.nombreMetodo(int
 
 # Todos los métodos de un archivo (así se mide lo que añade un candidato)
 java -jar ast-analyzer/ast-analyzer.jar <archivo.java> --all
+
+# Servidor: una petición JSON por línea y una respuesta por línea, sin arrancar otra JVM
+echo '{"file": "A.java", "anchor": "--all"}' | java -jar ast-analyzer/ast-analyzer.jar serve
 ```
+
+El modo `serve` es el que usan los scripts de Python. Cada petición lleva `anchor` (línea, firma o `--all`) y el código, en `file` (ruta) o en `source` (texto). La respuesta es `{"result": …}` o `{"error": "…"}`.
 
 En las signaturas, los tipos se escriben **como en el código fuente**: el analizador compara el texto, sin resolver los `import`. Si el método declara `String`, `java.lang.String` no lo encuentra, y al revés. Los espacios dan igual.
 

@@ -20,6 +20,7 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -71,13 +72,18 @@ public class ASTAnalyzer {
             ParserConfiguration.LanguageLevel.JAVA_16,
             ParserConfiguration.LanguageLevel.JAVA_11);
 
-    /** Parsea un fichero; si ningún nivel lo acepta, lanza el error del nivel más alto. */
+    /** Parsea un fichero (UTF-8). */
     static CompilationUnit parse(Path file) throws IOException {
+        return parse(new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+    }
+
+    /** Parsea código Java; si ningún nivel lo acepta, lanza el error del nivel más alto. */
+    static CompilationUnit parse(String source) {
         ParseProblemException error = null;
         for (ParserConfiguration.LanguageLevel level : LANGUAGE_LEVELS) {
             StaticJavaParser.getParserConfiguration().setLanguageLevel(level);
             try {
-                return StaticJavaParser.parse(file);
+                return StaticJavaParser.parse(source);
             } catch (ParseProblemException e) {
                 if (error == null) error = e;
             }
@@ -102,11 +108,18 @@ public class ASTAnalyzer {
             return;
         }
 
+        // Modo servidor: una petición por línea, para no arrancar una JVM por medición.
+        if (args.length == 1 && args[0].equals("serve")) {
+            AnalyzerServer.run(System.in, System.out);
+            return;
+        }
+
         if (args.length < 2) {
             System.err.println("Uso:");
             System.err.println("  java -jar ast-analyzer.jar <archivo.java> <linea|firma>");
             System.err.println("  java -jar ast-analyzer.jar <archivo.java> --all");
             System.err.println("  java -jar ast-analyzer.jar scan <raiz_proyecto> [umbral]");
+            System.err.println("  java -jar ast-analyzer.jar serve");
             System.exit(1);
         }
 
@@ -114,32 +127,32 @@ public class ASTAnalyzer {
         String anchor = args[1];
 
         try {
-            CompilationUnit cu = parse(Path.of(filePath));
-
-            if (anchor.equals(ALL_METHODS)) {
-                System.out.println(new Gson().toJson(analyzeAll(cu)));
-                return;
-            }
-
-            Optional<CallableDeclaration<?>> method = isInteger(anchor)
-                    ? findByLine(cu, Integer.parseInt(anchor))
-                    : findBySignature(cu, anchor);
-
-            if (method.isEmpty()) {
-                System.err.println("No se encontró ningún método para: " + anchor);
-                System.exit(2);
-                return;
-            }
-
-            MethodMetrics metrics = analyzeMethod(method.get());
-
-            Gson gson = new GsonBuilder().setPrettyPrinting().create();
-            System.out.println(gson.toJson(metrics));
-
+            Object result = analyze(parse(Path.of(filePath)), anchor);
+            System.out.println(new GsonBuilder().setPrettyPrinting().create().toJson(result));
+        } catch (MethodNotFoundException e) {
+            System.err.println(e.getMessage());
+            System.exit(2);
         } catch (Exception e) {
             System.err.println("Error al parsear el archivo: " + e.getMessage());
             System.exit(3);
         }
+    }
+
+    /** No hay un método, y solo uno, que corresponda a la línea o a la firma pedida. */
+    static final class MethodNotFoundException extends Exception {
+        MethodNotFoundException(String message) {
+            super(message);
+        }
+    }
+
+    /** Métricas del método que indica `anchor` (línea o firma) o, con --all, de todos. */
+    static Object analyze(CompilationUnit cu, String anchor) throws MethodNotFoundException {
+        if (anchor.equals(ALL_METHODS)) return analyzeAll(cu);
+        Optional<CallableDeclaration<?>> method = isInteger(anchor)
+                ? findByLine(cu, Integer.parseInt(anchor))
+                : findBySignature(cu, anchor);
+        return analyzeMethod(method.orElseThrow(
+                () -> new MethodNotFoundException("No se encontró ningún método para: " + anchor)));
     }
 
     // -------------------------------------------------------------------------
@@ -449,7 +462,8 @@ public class ASTAnalyzer {
      * clase), por lo que la firma es estable ante refactorizaciones que cambian
      * las líneas.
      */
-    private static Optional<CallableDeclaration<?>> findBySignature(CompilationUnit cu, String signatureArg) {
+    private static Optional<CallableDeclaration<?>> findBySignature(CompilationUnit cu, String signatureArg)
+            throws MethodNotFoundException {
         ParsedSignature parsed = parseSignature(signatureArg);
         List<CallableDeclaration<?>> matches = new ArrayList<>();
 
@@ -475,12 +489,13 @@ public class ASTAnalyzer {
             if (inScope.size() == 1) {
                 return Optional.of(inScope.get(0));
             }
-            System.err.println("Ambiguo: la firma coincide con varios métodos:");
+            StringBuilder message = new StringBuilder("Ambiguo: la firma coincide con varios métodos:");
             for (CallableDeclaration<?> m : matches) {
                 int line = m.getRange().map(r -> r.begin.line).orElse(-1);
-                System.err.println("  " + enclosingClassPath(m) + "." + signature(m) + " @ línea " + line);
+                message.append("\n  ").append(enclosingClassPath(m)).append('.').append(signature(m))
+                        .append(" @ línea ").append(line);
             }
-            return Optional.empty();
+            throw new MethodNotFoundException(message.toString());
         }
         return Optional.empty();
     }

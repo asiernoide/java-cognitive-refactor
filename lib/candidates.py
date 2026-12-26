@@ -1,6 +1,6 @@
 """
-Medición de un candidato: se inserta en la copia de trabajo, se mira qué métodos cambian
-en el fichero y se deshace.
+Medición de un candidato: se mira qué métodos cambian en el fichero al insertarlo. Se hace
+en memoria, sin escribir en la copia de trabajo.
 
 La complejidad de un candidato es la de TODO el código que añade: el método
 refactorizado más los métodos nuevos, sea cual sea la técnica. Se compara la lista de
@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 
 from lib import ast_analyzer as ast
-from lib import java_source, workspace
+from lib import java_source
 
 METRICS = {"cc": "cognitive_complexity", "cyclo": "cyclomatic_complexity",
            "loc": "loc", "invocations": "method_invocations"}
@@ -87,9 +87,10 @@ def measure(before: list[dict], after: list[dict], target: tuple[str, str],
     return result
 
 
-def evaluate(work_path: Path, rel_file: str, target: tuple[str, str], main_code: str,
+def evaluate(full_path: Path, target: tuple[str, str], main_code: str,
              new_methods: list[str]) -> dict:
-    """Aplica el candidato, lo mide y lo deshace. Lanza InvalidCandidate si no vale.
+    """Mide el fichero con el candidato insertado, sin modificarlo. Lanza InvalidCandidate si
+    el candidato no vale.
 
     La CC y la ciclomática son el TOTAL del código que añade: el método principal más todos
     los métodos nuevos, con cualquier técnica. Así, mover la complejidad a otro método no
@@ -101,17 +102,16 @@ def evaluate(work_path: Path, rel_file: str, target: tuple[str, str], main_code:
     if not java_source.looks_like_java_method(main_code):
         raise InvalidCandidate("salida del LLM vacía o demasiado corta")
 
-    full_path = work_path / rel_file
     before = methods_of(full_path)
     current = find_method(before, target)
     if current is None:
         raise InvalidCandidate("no se encuentra el método en la copia de trabajo")
-    if not java_source.apply_candidate(full_path, current, main_code, new_methods):
+    changed = java_source.with_candidate(full_path, current, main_code, new_methods)
+    if changed is None:
         raise InvalidCandidate("no se pudo insertar el candidato en el fichero")
+    content, encoding = changed
     try:
-        after = ast.analyze_all_methods(str(full_path))
+        after = ast.analyze_source(content.decode(encoding))
     except ast.AnalyzerError as e:
         raise InvalidCandidate(f"no parsea: {e}") from e
-    finally:
-        workspace.git_restore(work_path, rel_file)  # deshacer el cambio
     return measure(before, after, target, declared_helpers=len(new_methods))

@@ -2,7 +2,8 @@
 
 import unittest
 
-from lib import candidates
+from lib import ast_analyzer, candidates, java_source
+from tests.support import TempDirTestCase, requires_java
 
 
 def method(signature, cc=0, cyclo=1, enclosing="A", loc=3, invocations=0):
@@ -52,6 +53,33 @@ class MeasureTests(unittest.TestCase):
         result = self.measure(method("m(int)", cc=1), method("other()"), method("other(int)", cc=2),
                               method("m(int)", cc=4, enclosing="A.B"))
         self.assertEqual(result["cc"], 7)
+
+
+@requires_java
+class EvaluateTests(TempDirTestCase):
+    def test_the_file_is_not_touched(self):
+        java = self.tmp / "A.java"
+        java.write_text("class A {\n    int m() {\n        return 1;\n    }\n}\n", encoding="utf-8")
+        before = java.read_bytes(), java.stat().st_mtime_ns
+        for main, new in (("int m() { return other(); }", ["int other() { if (x) { return 1; } return 2; }"]),
+                          ("int m() { return 1", []), ("int n() { return 100000; }", [])):
+            try:
+                result = candidates.evaluate(java, ("A", "m()"), main, new)
+                self.assertEqual((result["cc"], result["new_method_count"]), (1, 1))
+            except candidates.InvalidCandidate:
+                self.assertFalse(new)
+            self.assertEqual((java.read_bytes(), java.stat().st_mtime_ns), before)
+
+    def test_what_is_measured_is_what_would_be_written(self):
+        """Un fichero ISO-8859-1 no puede guardar todos los caracteres: se escapan."""
+        java = self.tmp / "A.java"
+        java.write_bytes('class A {\r\n    String m() { return "año"; }\r\n}\r\n'.encode("latin-1"))
+        [base] = ast_analyzer.analyze_all_methods(str(java))
+        main = 'String m() { return "año €😀"; }'
+        self.assertEqual(candidates.evaluate(java, ("A", "m()"), main, [])["cc"], 0)
+        self.assertTrue(java_source.apply_candidate(java, base, main, []))
+        self.assertIn('return "año \\u20ac\\ud83d\\ude00";'.encode("latin-1"), java.read_bytes())
+        self.assertEqual(len(ast_analyzer.analyze_all_methods(str(java))), 1)
 
 
 if __name__ == "__main__":
