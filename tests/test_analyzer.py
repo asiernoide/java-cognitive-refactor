@@ -5,7 +5,10 @@ y de las definiciones de docs/ast-metrics.md, no de lo que devuelva hoy el anali
 """
 
 import functools
+import shutil
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from lib import ast_analyzer as ast
@@ -39,6 +42,15 @@ LINE_FIELDS = {"method_start_line", "method_end_line"}
 def scan_fixture(project, threshold=-1):
     """Escaneo cacheado de un fixture de solo lectura (cada JVM cuesta ~0,5 s)."""
     return tuple(scan(project, threshold))
+
+
+def scan_modern():
+    """Todos los métodos de ModernSyntax.java, copiado a un proyecto temporal con src/main/java."""
+    with tempfile.TemporaryDirectory(prefix="tfm_modern_") as tmp:
+        sources = Path(tmp) / "src" / "main" / "java" / "modern"
+        sources.mkdir(parents=True)
+        shutil.copy(MODERN_JAVA, sources)
+        return scan(Path(tmp))
 
 
 def methods_of(project, enclosing_class, cached=True):
@@ -120,6 +132,58 @@ class StructuralMetricsTests(unittest.TestCase):
 
 
 @requires_java
+class ModernSyntaxTests(unittest.TestCase):
+    """Sintaxis de Java 12-17: records, switch con flechas, patrones y text blocks."""
+
+    # Valores contrastados con CognitiveComplexityVisitor de sonar-java 7.30.
+    COGNITIVE = {"clampedX": 1, "arrowStatement": 1, "patternMatching": 2, "textBlock": 1,
+                 "localRecord": 2}
+    # Etiquetas `case` de cada método: sentencia o expresión, y `case 1, 2` cuenta una vez.
+    CASES = {"switchExpression": 2, "groupedCases": 2, "arrowStatement": 1}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.methods = {m["method_name"]: m for m in scan_modern()}
+
+    def test_accepts_java_17_syntax(self):
+        for name, expected in self.COGNITIVE.items():
+            with self.subTest(method=name):
+                self.assertEqual(self.methods[name]["cognitive_complexity"], expected)
+
+    def test_contextual_keywords_are_still_valid_identifiers(self):
+        cases = {
+            "sealed.java": "class A { boolean sealed() { int sealed = 1; return sealed > 0; } }",
+            "permits.java": "class A { int m(int permits) { return permits; } }",
+            "record.java": "class record { int m() { return 1; } }",
+            # con sintaxis moderna en el mismo fichero
+            "mixed.java": "class A { int m(int sealed) { return switch (sealed) "
+                          "{ case 1 -> 1; default -> 0; }; } }",
+        }
+        with tempfile.TemporaryDirectory(prefix="tfm_keywords_") as tmp:
+            for name, source in cases.items():
+                with self.subTest(file=name):
+                    java = Path(tmp) / name
+                    java.write_text(source, encoding="utf-8")
+                    self.assertEqual(run_jar(java, 1).returncode, 0)
+
+    def test_case_labels_count_the_same_in_every_metric(self):
+        for name, cases in self.CASES.items():
+            with self.subTest(method=name):
+                m = self.methods[name]
+                self.assertEqual((m["switch_case_count"], m["branch_count"],
+                                  m["cyclomatic_complexity"]), (cases, cases, 1 + cases))
+
+    def test_methods_of_local_records_belong_to_the_enclosing_method(self):
+        self.assertIn("localRecord", self.methods)
+        self.assertNotIn("max", self.methods)
+
+    @known_bug(6)
+    def test_switch_expression_counts_like_a_switch(self):
+        # sonar-java (S3776) NO suma por una switch expression; ver la discusión en la issue.
+        self.assertEqual(self.methods["switchExpression"]["cognitive_complexity"], 1)
+
+
+@requires_java
 class LookupTests(TempDirTestCase):
     """Las distintas formas de pedir un método devuelven las mismas métricas."""
 
@@ -194,13 +258,6 @@ class LookupTests(TempDirTestCase):
             with self.subTest(case=label):
                 self.assertEqual(run_jar(*args).returncode, code)
 
-    @known_bug(5)
-    def test_accepts_java_17_syntax(self):
-        self.assertEqual(analyze(MODERN_JAVA, "patternMatching(Object)")["cognitive_complexity"], 2)
-
-    @known_bug(6)
-    def test_switch_expression_counts_like_a_switch(self):
-        self.assertEqual(analyze(MODERN_JAVA, "switchExpression(int)")["cognitive_complexity"], 1)
 
 
 @requires_java
