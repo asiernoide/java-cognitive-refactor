@@ -655,50 +655,32 @@ public class ASTAnalyzer {
 
     // -------------------------------------------------------------------------
     // PROFUNDIDAD MÁXIMA DE IFS ANIDADOS
-    // Recorre recursivamente el AST midiendo la profundidad de anidamiento
-    // de IfStmt dentro de otros IfStmt (ignorando el else-if plano).
+    // Profundidad de anidamiento de IfStmt dentro de otros IfStmt (ignorando el
+    // else-if plano). Baja por TODOS los nodos del AST: los bloques de un case o de
+    // un catch, los cuerpos de lambdas y las clases anónimas no son hijos Statement
+    // directos, y sus if también cuentan.
     // -------------------------------------------------------------------------
 
     private static int computeMaxIfNesting(CallableDeclaration<?> method) {
-        if (getBody(method).isEmpty()) return 0;
-        return maxIfDepth(getBody(method).get(), 0);
+        return getBody(method).map(body -> maxIfDepth(body, 0)).orElse(0);
     }
 
-    private static int maxIfDepth(Statement stmt, int currentDepth) {
-        if (stmt instanceof IfStmt ifStmt) {
-            int depth = currentDepth + 1;
-            int maxInThen = maxIfDepth(ifStmt.getThenStmt(), depth);
-
-            // El else-if directo NO suma profundidad (es un bloque plano)
-            int maxInElse = 0;
+    private static int maxIfDepth(Node node, int depth) {
+        if (node instanceof IfStmt ifStmt) {
+            int inside = depth + 1;
+            int max = Math.max(inside, maxIfDepth(ifStmt.getCondition(), depth));
+            max = Math.max(max, maxIfDepth(ifStmt.getThenStmt(), inside));
             if (ifStmt.getElseStmt().isPresent()) {
                 Statement elseStmt = ifStmt.getElseStmt().get();
-                if (elseStmt instanceof IfStmt) {
-                    // else-if: continúa en el mismo nivel
-                    maxInElse = maxIfDepth(elseStmt, currentDepth);
-                } else {
-                    maxInElse = maxIfDepth(elseStmt, depth);
-                }
-            }
-
-            return Math.max(depth, Math.max(maxInThen, maxInElse));
-        }
-
-        if (stmt instanceof BlockStmt block) {
-            int max = currentDepth;
-            for (Statement child : block.getStatements()) {
-                max = Math.max(max, maxIfDepth(child, currentDepth));
+                // El else-if directo NO suma profundidad (es un bloque plano)
+                max = Math.max(max, maxIfDepth(elseStmt, elseStmt instanceof IfStmt ? depth : inside));
             }
             return max;
         }
 
-        // Para otros statements con cuerpo (for, while, try...) seguimos bajando
-        int max = currentDepth;
-        for (Statement child : stmt.findAll(Statement.class, s -> s != stmt)) {
-            // Solo bajar un nivel directo para no sobrecontar
-            if (stmt.getChildNodes().contains(child)) {
-                max = Math.max(max, maxIfDepth(child, currentDepth));
-            }
+        int max = depth;
+        for (Node child : node.getChildNodes()) {
+            max = Math.max(max, maxIfDepth(child, depth));
         }
         return max;
     }
@@ -706,75 +688,44 @@ public class ASTAnalyzer {
     // -------------------------------------------------------------------------
     // CADENAS DE IFS ANIDADOS SIN STATEMENTS INTERMEDIOS
     //
-    // Hay dos variantes según si el if interior tiene else o no:
+    // Una cadena es un if cuyo then contiene SOLO otro if. Hay dos variantes:
     //
-    // Sin else → colapsable con &&:
+    // Colapsable con && (nested_if_chains): ninguno de los dos if tiene else.
     //   if (a) {
     //       if (b) { st1; }   <-- equivale exactamente a if(a && b)
     //   }
     //
-    // Con else → NO colapsable con && (el else pertenece al if interior
-    // y cambiaría la semántica). Candidato a Extract Method:
+    // Con else en el if interior (nested_if_chains_with_else): NO colapsable,
+    // candidata a Extract Method.
     //   if (a) {
     //       if (b) { st1; }
     //       else   { st2; }   <-- st2 se ejecuta cuando a=true y b=false;
     //   }                         colapsar con && eliminaría ese caso
     //
-    // En ambos casos NO se cuenta si hay statements entre el if exterior
-    // y el if interior:
+    // Si solo tiene else el if EXTERIOR tampoco se puede colapsar, y no cuenta en
+    // ninguna de las dos:
+    //   if (a) {
+    //       if (b) { st1; }
+    //   } else { st2; }       <-- con a=true y b=false no se ejecuta nada, pero
+    //                             if(a && b) st1; else st2; ejecutaría st2
+    //
+    // Tampoco se cuenta si hay statements entre el if exterior y el interior:
     //   if (a) {
     //       x++;              <-- código entre medias: no es cadena directa
     //       if (b) { ... }
     //   }
     //
-    // @param countWithElse  true  → cuenta cadenas cuyo if interior tiene else
-    //                       false → cuenta cadenas cuyo if interior NO tiene else
+    // @param innerWithElse  true  → cadenas cuyo if interior tiene else
+    //                       false → cadenas colapsables con &&
     // -------------------------------------------------------------------------
 
-    private static int countNestedIfChains(CallableDeclaration<?> method, boolean countWithElse) {
-        if (getBody(method).isEmpty()) return 0;
-        int[] count = {0};
-        findNestedIfChains(getBody(method).get(), count, countWithElse);
-        return count[0];
-    }
-
-    private static void findNestedIfChains(Statement stmt, int[] count, boolean countWithElse) {
-        if (stmt instanceof IfStmt ifStmt) {
-            Statement thenStmt = ifStmt.getThenStmt();
-            Statement innerStmt = unwrapBlock(thenStmt);
-
-            if (innerStmt instanceof IfStmt innerIf) {
-                // El then contiene SOLO otro if: comprobar si tiene else
-                boolean innerHasElse = innerIf.getElseStmt().isPresent();
-
-                if (innerHasElse == countWithElse) {
-                    count[0]++;
-                }
-                // Continuar buscando cadenas dentro del if interior
-                findNestedIfChains(innerStmt, count, countWithElse);
-            } else {
-                // El then no es un if directo: seguir buscando dentro
-                findNestedIfChains(thenStmt, count, countWithElse);
-            }
-
-            // Buscar también dentro del else
-            ifStmt.getElseStmt().ifPresent(e -> findNestedIfChains(e, count, countWithElse));
-            return;
-        }
-
-        if (stmt instanceof BlockStmt block) {
-            for (Statement child : block.getStatements()) {
-                findNestedIfChains(child, count, countWithElse);
-            }
-            return;
-        }
-
-        // Otros statements: buscar dentro de sus hijos directos
-        for (var child : stmt.getChildNodes()) {
-            if (child instanceof Statement s) {
-                findNestedIfChains(s, count, countWithElse);
-            }
-        }
+    private static int countNestedIfChains(CallableDeclaration<?> method, boolean innerWithElse) {
+        return method.findAll(IfStmt.class, outer -> {
+            if (!(unwrapBlock(outer.getThenStmt()) instanceof IfStmt inner)) return false;
+            return innerWithElse
+                    ? inner.getElseStmt().isPresent()
+                    : inner.getElseStmt().isEmpty() && outer.getElseStmt().isEmpty();
+        }).size();
     }
 
     /**

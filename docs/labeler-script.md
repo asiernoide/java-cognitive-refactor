@@ -10,9 +10,9 @@ Transforma `if` anidados directamente en una sola condición compuesta.
 
 | Regla | Métrica utilizada |
 |---|---|
-| Se activa si hay **al menos 1** cadena de `if` anidados sin `else` | `nested_if_chains > 0` |
+| Se activa si hay **al menos 1** cadena de `if` anidados sin `else` (ni en el exterior ni en el interior) | `nested_if_chains > 0` |
 
-`nested_if_chains` cuenta cadenas del tipo `if(a) { if(b) { ... } }` donde el `if` interior no tiene `else`. Son directamente colapsables con `&&` sin alterar la semántica.
+`nested_if_chains` cuenta cadenas del tipo `if(a) { if(b) { ... } }` donde ninguno de los dos `if` tiene `else`. Son directamente colapsables con `&&` sin alterar la semántica.
 
 ### 2. Lambda Map (`refactor_lambda_map`)
 

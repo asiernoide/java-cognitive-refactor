@@ -47,6 +47,80 @@ public class StructuralCases {
         }
     }
 
+    public void bothElse(boolean a, boolean b) {
+        if (a) {
+            if (b) {
+                work();
+            } else {
+                work();
+            }
+        } else {
+            work();
+        }
+    }
+
+    public void chainInElseIf(boolean a, boolean b, boolean c) {
+        if (a) {
+            work();
+        } else if (b) {
+            if (c) {
+                work();
+            }
+        }
+    }
+
+    public void ifsInsideLambda(List<Integer> xs, boolean a) {
+        xs.forEach(x -> {
+            if (a) {
+                if (x > 0) {
+                    work();
+                }
+            }
+        });
+    }
+
+    public Runnable ifsInsideAnonymousClass(boolean a, boolean b) {
+        return new Runnable() {
+            @Override
+            public void run() {
+                if (a) {
+                    if (b) {
+                        work();
+                    }
+                }
+            }
+        };
+    }
+
+    public void ifsInsideSynchronizedAndLabel(boolean a, boolean b) {
+        synchronized (this) {
+            block:
+            {
+                if (a) {
+                    if (b) {
+                        break block;
+                    }
+                }
+            }
+        }
+    }
+
+    public void ifAroundSwitch(int k, boolean a, boolean b, boolean c) {
+        if (a) {
+            switch (k) {
+                case 1:
+                    if (b) {
+                        if (c) {
+                            work();
+                        }
+                    }
+                    break;
+                default:
+                    work();
+            }
+        }
+    }
+
     public void elseIfIsFlat(boolean a, boolean b, boolean c) {
         if (a) {
             work();

@@ -112,13 +112,23 @@ class StructuralMetricsTests(unittest.TestCase):
         self.assertMetrics("loopBodies", foreach_count=2, simple_foreach_count=2,
                            loop_body_max_statements=3)
 
-    @known_bug(7)
     def test_ifs_inside_case_and_catch_are_counted(self):
         self.assertMetrics("ifsInsideSwitchAndCatch", max_if_nesting=2, nested_if_chains=2)
 
-    @known_bug(8)
+    def test_ifs_inside_nested_blocks_are_counted(self):
+        self.assertMetrics("ifsInsideLambda", max_if_nesting=2, nested_if_chains=1)
+        self.assertMetrics("ifsInsideAnonymousClass", max_if_nesting=2, nested_if_chains=1)
+        self.assertMetrics("ifsInsideSynchronizedAndLabel", max_if_nesting=2, nested_if_chains=1)
+        # la profundidad se arrastra a través del case: if > switch > if > if
+        self.assertMetrics("ifAroundSwitch", max_if_nesting=3, nested_if_chains=1)
+
     def test_outer_else_prevents_collapsing(self):
-        self.assertMetrics("outerElse", nested_if_chains=0)
+        self.assertMetrics("outerElse", nested_if_chains=0, nested_if_chains_with_else=0)
+        self.assertMetrics("bothElse", nested_if_chains=0, nested_if_chains_with_else=1)
+
+    def test_else_if_without_else_is_still_collapsible(self):
+        # else if (b) { if (c) … } equivale a else if (b && c) …
+        self.assertMetrics("chainInElseIf", nested_if_chains=1, max_if_nesting=2)
 
     @known_bug(9)
     def test_reduce_requires_an_accumulation(self):
