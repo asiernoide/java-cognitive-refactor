@@ -97,16 +97,21 @@ Aplica las reglas sobre las métricas del agregado y guarda `analysis/output/agg
 ### 4. Bucle de refactorización con LLM
 
 ```bash
-python refactor_loop.py [--project <proyecto>] [--limit N] [--dry-run]
+python refactor_loop.py [--project <proyecto>] [--limit N] [--dry-run] [--run-id <nombre>] [--fresh]
 ```
 
-Lee el dataset clasificado (`analysis/output/aggregated_method_data_metrics_labels.csv`), crea (o reutiliza) las copias de trabajo en `WORK_DIR` y procesa cada método con `refactor_*` = 1. Los métodos se localizan por **signatura** (`nombre + tipos de parámetros`, única dentro de una clase) porque tras editar un archivo las líneas cambian. Cada ejecución, llamada al LLM, candidato (válido o no) y decisión se registra en `data/refactor_log.jsonl` como un evento con su tipo (esquema en [docs/log-schema.md](docs/log-schema.md)). `--dry-run` no deja cambios ni commits.
+Lee el dataset clasificado (`analysis/output/aggregated_method_data_metrics_labels.csv`), crea (o reutiliza) las copias de trabajo en `WORK_DIR` y procesa cada método con `refactor_*` = 1. Los métodos se localizan por **signatura** (`nombre + tipos de parámetros`, única dentro de una clase) porque tras editar un archivo las líneas cambian. Cada ejecución, llamada al LLM, candidato (válido o no) y decisión se registra en `data/refactor_log.jsonl` como un evento con su tipo (esquema en [docs/log-schema.md](docs/log-schema.md)).
+
+- **Reanudación:** al repetir el mismo comando se saltan los métodos ya resueltos. Si el log se generó con otra configuración (λ, límite de ciclomática, modelo, temperatura, razonamiento, modo o semilla), el bucle se detiene y dice qué ha cambiado, para no mezclar experimentos. `--force-resume` continúa de todos modos.
+- **`--run-id <nombre>`:** ejecución independiente, con su propio log (`data/refactor_log_<nombre>.jsonl`) y sus propias copias de trabajo (`out/<nombre>/`). Es la forma recomendada de lanzar un experimento.
+- **`--fresh`:** empieza de cero. Borra el log y vuelve a crear las copias desde `projects/`, así que todas las ejecuciones parten del mismo código. Los refactors anteriores no se pierden: quedan en una rama `previa/<fecha>` de cada copia. Con `--project` solo afecta a esos proyectos.
+- **`--dry-run`:** llama al LLM y mide los candidatos, pero no deja cambios ni commits. Sus entradas del log llevan `dry_run: true` y no cuentan al reanudar, en los resúmenes ni en el dataset de entrenamiento. Con `--fresh` no borra nada.
 
 - **Modo batch:** `REFACTOR_MODE=batch` agrupa varios métodos en una sola llamada LLM (JSON); el lote se trocea por `REFACTOR_BATCH_MAX_METHODS` y `REFACTOR_BATCH_OUTPUT_BUDGET` para no truncar la respuesta. Los que fallan (no parsean, JSON inválido, ausentes) se reintentan en rondas dirigidas (`REFACTOR_BATCH_RETRIES`) reenviando el error exacto al modelo. Si aun así fallan, se reintentan individualmente en modo stream (`REFACTOR_STREAM_FALLBACK`); los que sigan fallando se registran como `llm_error` y **se reintentan al reanudar** (junto con `not_found`, `no_valid_candidate` y `apply_failed`).
-- **Ejecución paralela:** `run_parallel.py` reparte los proyectos entre N workers (un proyecto lo procesa un solo worker, cada uno con su workspace y su log) y fusiona después los logs parciales:
+- **Ejecución paralela:** `run_parallel.py` reparte los proyectos entre N workers y fusiona después los logs parciales. Cada worker tiene su propio log, pero **todos comparten el directorio de copias** (`WORK_DIR`, o `WORK_DIR/<run-id>` con `--run-id`): no se pisan porque cada proyecto lo procesa un solo worker. Las opciones de aislamiento son las mismas que en `refactor_loop.py`:
 
 ```bash
-python run_parallel.py -n 4 [--fresh] [--dry-run --limit N] [--resume F]
+python run_parallel.py -n 4 [--run-id <nombre>] [--fresh] [--dry-run --limit N] [--resume F]
 ```
 
 - **Panel de progreso:** con `SHOW_TERMINAL=1` (tanto en `refactor_loop.py` como en `run_parallel.py`) se abre una consola aparte con el progreso en vivo —líneas de log, refactors conservados por worker y últimas líneas—; se cierra sola al terminar el proceso.
@@ -138,7 +143,32 @@ python -m lib.lambda_rescoring --log data/refactor_log_lambda_0.jsonl --lambdas 
 
 Re-puntúa con cada λ los candidatos válidos de un solo log, con la misma regla que el bucle (`lib/scoring.py`), y da por λ los aceptados, ΔCC y ΔCyclo, y los métodos con CC ≤ 15 y la reducción de CC sobre bases fijas: todos los métodos del dataset, los elegibles y los aceptados. Detalles en [docs/lambda-rescoring.md](docs/lambda-rescoring.md).
 
-### 8. Uso directo del analizador AST
+### 8. Reproducir los experimentos de λ
+
+Una ejecución completa por valor de λ, cada una con su log y sus copias. Con el `.env` de los experimentos (ver `.env.example`):
+
+```bash
+# Linux / macOS / Git Bash
+REFACTOR_CYCLO_PENALTY=0   python run_parallel.py -n 2 --run-id lambda_0
+REFACTOR_CYCLO_PENALTY=0.5 python run_parallel.py -n 2 --run-id lambda_05
+REFACTOR_CYCLO_PENALTY=1   python run_parallel.py -n 2 --run-id lambda_1
+```
+
+```powershell
+# PowerShell
+$env:REFACTOR_CYCLO_PENALTY = "0";   python run_parallel.py -n 2 --run-id lambda_0
+$env:REFACTOR_CYCLO_PENALTY = "0.5"; python run_parallel.py -n 2 --run-id lambda_05
+$env:REFACTOR_CYCLO_PENALTY = "1";   python run_parallel.py -n 2 --run-id lambda_1
+```
+
+La variable de entorno tiene prioridad sobre el `.env`. Los resultados quedan en `data/refactor_log_lambda_0.jsonl`, `data/refactor_log_lambda_05.jsonl` y `data/refactor_log_lambda_1.jsonl`, que son los nombres que usan los ejemplos de esta sección, y los refactors en `out/lambda_0/`, `out/lambda_05/` y `out/lambda_1/`. Si una ejecución se corta, el mismo comando la reanuda.
+
+> [!NOTE]
+> Los logs `refactor_log_lambda_*.jsonl` publicados se generaron antes de que existiera `--run-id`: se renombraron a mano y las copias se restauraron a mano entre ejecuciones.
+
+Comparar así los λ mezcla el efecto de λ con la variabilidad del LLM. Para aislar el de λ basta una ejecución y la [re-puntuación](#7-comparar-valores-de-λ-sin-llamar-al-llm).
+
+### 9. Uso directo del analizador AST
 
 ```bash
 # Escaneo de un proyecto: métodos con cognitive_complexity > umbral (15 por defecto)

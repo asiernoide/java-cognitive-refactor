@@ -23,8 +23,9 @@ Config (.env):
 
 Uso:
     python refactor_loop.py [--project X] [--limit N] [--dry-run]
-                           [--fresh] [--log F] [--resume F] [--quiet]
-    python run_parallel.py -n 4 [--fresh] [--resume F]
+                           [--run-id ID] [--fresh] [--log F] [--resume F]
+                           [--force-resume] [--quiet]
+    python run_parallel.py -n 4 [--run-id ID] [--fresh] [--resume F]
 """
 
 import argparse
@@ -33,6 +34,7 @@ import os
 import random
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -154,7 +156,8 @@ SYSTEM_PROMPT_BATCH_RETRY = (
 )
 
 RNG = random.Random(SEED)
-LOG_PATH = DATA_DIR / "refactor_log.jsonl"
+LOG_PATH = refactor_log.log_path(DATA_DIR)
+DRY_RUN = False  # --dry-run: las entradas del log se marcan y no cuentan al reanudar
 # Dataset clasificado (main.py -> aggregate_method_data.py -> metrics_classifier.py):
 # es la fuente del bucle; incluye la columna `project` y las técnicas `refactor_*`.
 CLASSIFIED_DATASET = (
@@ -261,6 +264,9 @@ def load_done_keys(resume_path: Path | None = None) -> set[tuple[str, str, int]]
                 continue
             # Solo los estados "asentados" cuentan como hechos; los fallos
             # (llm_error, not_found, no_valid_candidate, apply_failed) se reintentan.
+            # Un dry-run no deja nada hecho.
+            if refactor_log.is_dry_run(e):
+                continue
             if e.get("status") in SETTLED_STATUSES and e.get("start_line") is not None:
                 keys.add((e["project"], e["file"], int(e["start_line"])))
     return keys
@@ -484,6 +490,8 @@ def select_best(candidates: list[dict], base_cc: int, base_cyclo: int) -> tuple[
 def log_entry(event: str, **fields):
     """Añade una entrada al log con su tipo de evento y la versión del esquema."""
     entry = {"event": event, "schema_version": refactor_log.SCHEMA_VERSION, **fields}
+    if DRY_RUN:
+        entry["dry_run"] = True
     entry.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%S"))
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -519,19 +527,52 @@ def _repo_commit() -> dict:
     return {"git_commit": head.stdout.strip(), "git_dirty": bool(dirty.stdout.strip())}
 
 
-def log_run_config(client, args) -> None:
-    """Cabecera de la ejecución: lo necesario para saber cómo se generó el log."""
+def run_config(client, args) -> dict:
+    """Configuración de la ejecución: lo necesario para saber cómo se generó el log."""
     batch = REFACTOR_MODE == "batch"
-    log_entry(RUN_CONFIG,
-              cyclo_penalty=CYCLO_PENALTY, max_cyclo_delta_pct=MAX_CYCLO_DELTA_PCT,
-              cc_threshold=CC_THRESHOLD, seed=SEED, mode=REFACTOR_MODE,
-              model=client.model, temperature=client.temperature,
-              reasoning_effort=client.reasoning_effort, max_tokens=REFACTOR_MAX_TOKENS,
-              batch_max_methods=REFACTOR_BATCH_MAX_METHODS if batch else None,
-              batch_retries=REFACTOR_BATCH_RETRIES if batch else None,
-              stream_fallback=REFACTOR_STREAM_FALLBACK,
-              projects=sorted(args.project.split(",")) if args.project else None,
-              limit=args.limit, dry_run=args.dry_run, **_repo_commit())
+    return dict(
+        run_id=args.run_id,
+        cyclo_penalty=CYCLO_PENALTY, max_cyclo_delta_pct=MAX_CYCLO_DELTA_PCT,
+        cc_threshold=CC_THRESHOLD, seed=SEED, mode=REFACTOR_MODE,
+        model=client.model, temperature=client.temperature,
+        reasoning_effort=client.reasoning_effort, max_tokens=REFACTOR_MAX_TOKENS,
+        batch_max_tokens=REFACTOR_BATCH_MAX_TOKENS if batch else None,
+        batch_max_methods=REFACTOR_BATCH_MAX_METHODS if batch else None,
+        batch_retries=REFACTOR_BATCH_RETRIES if batch else None,
+        stream_fallback=REFACTOR_STREAM_FALLBACK,
+        projects=sorted(args.project.split(",")) if args.project else None,
+        limit=args.limit, dry_run=args.dry_run, **_repo_commit())
+
+
+def check_resume_config(resume_path: Path, config: dict, fresh_projects: set[str] | None,
+                        fresh: bool) -> str | None:
+    """Motivo por el que no se puede continuar un log con esta configuración, o None.
+
+    Mezclar en un log resultados de dos configuraciones (otro λ, otro modelo...) los hace
+    incomparables. No cuentan las entradas que `--fresh` va a borrar.
+    """
+    if not resume_path.exists() or (fresh and fresh_projects is None):
+        return None
+    entries = refactor_log.read_log(resume_path)
+    dropped = fresh_projects if fresh else set()
+    if not any(refactor_log.event_of(e) == DECISION and not refactor_log.is_dry_run(e)
+               and e.get("project") not in dropped for e in entries):
+        return None
+    previous = refactor_log.last_run_config(entries)
+    if previous is None:
+        print(f"[AVISO] {resume_path} no guarda con qué configuración se generó (log anterior "
+              f"al esquema v2): comprueba que λ, el modelo y el modo son los mismos.")
+        return None
+    if previous.get("git_commit") != config.get("git_commit"):
+        print(f"[AVISO] el código del bucle ha cambiado desde la última ejecución de "
+              f"{resume_path} ({previous.get('git_commit')} → {config.get('git_commit')})")
+    differences = refactor_log.config_differences(previous, config)
+    if not differences:
+        return None
+    return (f"{resume_path} se generó con otra configuración:\n  - "
+            + "\n  - ".join(differences)
+            + "\nUsa --run-id <nombre> para una ejecución aparte, --fresh para empezar de cero "
+              "o --force-resume para continuar de todos modos.")
 
 
 # ---------------------------------------------------------------------------
@@ -710,7 +751,7 @@ def apply_best_candidate(work_path: Path, rel_file: str, signature: str, locate_
 
     if dry_run:
         workspace.git_restore(work_path, rel_file)
-        decision = "kept(dry-run)"
+        decision = "kept(dry-run)"  # se registra como kept_dry_run
         stats["kept_dry_run"] += 1
     else:
         workspace.git_commit(
@@ -765,12 +806,13 @@ def finalize_method(project: str, work_path: Path, rel_file: str, start_line: in
 
     # La decisión no repite los campos candidate_* del candidato aplicado (es el de
     # kept=true); solo los resume como chosen_* (ver docs/log-schema.md).
-    log_decision(project, rel_file, start_line, "kept", **where, decision=decision,
+    status = refactor_log.ACCEPTED_DRY_RUN if dry_run else refactor_log.ACCEPTED
+    log_decision(project, rel_file, start_line, status, **where, decision=decision,
                  technique=best["technique"], chosen_cc=best["cc"],
                  chosen_cyclo=best["cyclo"], chosen_loc=best["loc"],
                  chosen_invocations=best["invocations"], score=score)
     stats["methods_refactored"] += 1
-    return "kept"
+    return status
 
 
 def batch_entry(project: str, work_path: Path, row) -> tuple[dict | None, str | None]:
@@ -1019,10 +1061,19 @@ def parse_args():
     parser.add_argument("--project", help="Proyecto concreto (carpeta en projects/)")
     parser.add_argument("--limit", type=int, help="Máximo de métodos a procesar")
     parser.add_argument("--dry-run", action="store_true",
-                        help="No deja cambios permanentes ni commits en las copias")
+                        help="No deja cambios ni commits en las copias; lo que registra en el "
+                        "log no cuenta al reanudar ni en los resultados")
+    parser.add_argument("--run-id", type=refactor_log.check_run_id,
+                        help="Nombre de la ejecución: usa su propio log "
+                        "(data/refactor_log_<run-id>.jsonl) y sus propias copias (out/<run-id>/)")
     parser.add_argument("--fresh", action="store_true",
-                        help="Ignora la reanudación (borra el log y reprocesa todo)")
-    parser.add_argument("--log", help="Fichero de log de salida (default data/refactor_log.jsonl)")
+                        help="Empieza de cero: borra el log y vuelve a crear las copias desde "
+                        "projects/ (los refactors anteriores quedan en una rama previa/<fecha>). "
+                        "Con --project, solo esos proyectos. Con --dry-run no borra nada")
+    parser.add_argument("--force-resume", action="store_true",
+                        help="Reanuda aunque el log se generara con otra configuración")
+    parser.add_argument("--log", help="Fichero de log de salida (default data/refactor_log.jsonl "
+                        "o el de --run-id)")
     parser.add_argument("--resume", help="Fichero del que leer los métodos ya hechos para "
                         "reanudar (default: el mismo que --log)")
     parser.add_argument("--quiet", action="store_true",
@@ -1030,9 +1081,9 @@ def parse_args():
     return parser.parse_args()
 
 
-def _prepare_workspaces(own_projects) -> dict[str, Path]:
+def _prepare_workspaces(own_projects, work_dir: Path, fresh: bool = False) -> dict[str, Path]:
     """Crea/reutiliza las copias de trabajo y limpia restos de ejecuciones interrumpidas."""
-    pairs = workspace.ensure_workspace(PROJECTS_DIR, WORK_DIR, only=own_projects)
+    pairs = workspace.ensure_workspace(PROJECTS_DIR, str(work_dir), only=own_projects, fresh=fresh)
     for name, path in pairs:
         st = subprocess.run(["git", "-C", str(path), "status", "--porcelain"],
                             capture_output=True, text=True).stdout.strip()
@@ -1160,10 +1211,14 @@ def _run_after_tests(project: str, work_path: Path, baseline: dict | None) -> No
 def main():
     args = parse_args()
 
-    if args.log:
-        global LOG_PATH
-        LOG_PATH = Path(args.log)
+    global LOG_PATH, DRY_RUN
+    DRY_RUN = args.dry_run
+    if args.log or args.run_id:
+        LOG_PATH = Path(args.log) if args.log else refactor_log.log_path(DATA_DIR, args.run_id)
     resume_path = Path(args.resume) if args.resume else LOG_PATH
+    work_dir = Path(WORK_DIR) / args.run_id if args.run_id else Path(WORK_DIR)
+    own_projects = set(args.project.split(",")) if args.project else None
+    reset = args.fresh and not args.dry_run  # un dry-run no borra resultados
 
     client = llm_client.LLMClient()
     if not client.api_key:
@@ -1171,7 +1226,7 @@ def main():
         return
 
     print("Config:")
-    print(f"  WORK_DIR={WORK_DIR} CC_THRESHOLD={CC_THRESHOLD} "
+    print(f"  WORK_DIR={work_dir} CC_THRESHOLD={CC_THRESHOLD} "
           f"CYCLO_PENALTY={CYCLO_PENALTY} MAX_CYCLO_DELTA_PCT={MAX_CYCLO_DELTA_PCT} "
           f"SEED={SEED} REFACTOR_MAX_TOKENS={REFACTOR_MAX_TOKENS} RUN_TESTS={RUN_TESTS}")
     print(f"  MODO={REFACTOR_MODE}"
@@ -1180,17 +1235,22 @@ def main():
           f"reasoning_effort={client.reasoning_effort}")
     print(f"  LOG={LOG_PATH}")
 
-    if args.fresh and LOG_PATH.exists():
-        LOG_PATH.unlink()
-        print("[fresh] log reiniciado")
+    config = run_config(client, args)
+    if not args.dry_run and not args.force_resume:
+        conflict = check_resume_config(resume_path, config, own_projects, args.fresh)
+        if conflict:
+            sys.exit(f"ERROR: {conflict}")
+
+    if reset:
+        refactor_log.forget(LOG_PATH, own_projects)
+        print("[fresh] log reiniciado" + (f" para {args.project}" if own_projects else ""))
 
     # Panel de progreso en una consola aparte (si SHOW_TERMINAL=1). Los workers de
     # run_parallel se lanzan con --quiet, así que no abren su propio panel.
     if not args.quiet:
         progress_monitor.maybe_launch_terminal(DATA_DIR, LOG_PATH)
 
-    own_projects = set(args.project.split(",")) if args.project else None
-    work_map = _prepare_workspaces(own_projects)
+    work_map = _prepare_workspaces(own_projects, work_dir, fresh=reset)
 
     stats = {k: 0 for k in [
         "skipped_no_file", "skipped_no_technique", "skipped_not_found",
@@ -1203,7 +1263,7 @@ def main():
     if dataset is None:
         return
 
-    log_run_config(client, args)
+    log_entry(RUN_CONFIG, **config)
 
     done_keys = set() if args.fresh else load_done_keys(resume_path)
     if done_keys:

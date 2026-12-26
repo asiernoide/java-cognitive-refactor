@@ -28,6 +28,7 @@ import argparse
 import csv
 import io
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -43,13 +44,79 @@ TESTS = "tests"
 EVENTS = (RUN_CONFIG, LLM_CALL, CANDIDATE, FILTER, DECISION, TESTS)
 
 ACCEPTED = "kept"
+ACCEPTED_DRY_RUN = "kept_dry_run"  # se habría aplicado, pero era un --dry-run
 # Estados finales de un método, en el orden en que se muestran en el resumen.
 STATUSES = ("kept", "keep_original", "no_valid_candidate", "apply_failed",
-            "llm_error", "not_found", "no_technique", "no_file")
+            "llm_error", "not_found", "no_technique", "no_file", ACCEPTED_DRY_RUN)
 
 # Eventos v1 que eran llamadas al LLM: "llm_batch" (llamada inicial de un lote
 # con sus tokens) y "batch" (error de una llamada de lote).
 _LEGACY_LLM_EVENTS = {"llm_batch": True, "batch": False}
+
+
+# ---------------------------------------------------------------------------
+# Ficheros de cada ejecución
+# ---------------------------------------------------------------------------
+
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_WORKER_SUFFIX = re.compile(r"(^|_)w\d+$")  # reservado para los logs de run_parallel
+
+
+def check_run_id(run_id: str) -> str:
+    """Valida un --run-id: se usa como nombre de fichero y de carpeta."""
+    if not _RUN_ID.fullmatch(run_id) or _WORKER_SUFFIX.search(run_id):
+        raise ValueError(f"run-id no válido: {run_id!r} (letras, números, '.', '_' y '-'; "
+                         f"no puede acabar en w<número>, que son los logs de los workers)")
+    return run_id
+
+
+def log_path(data_dir: Path, run_id: str | None = None) -> Path:
+    """Log de una ejecución: refactor_log.jsonl o refactor_log_<run-id>.jsonl."""
+    return Path(data_dir) / (f"refactor_log_{run_id}.jsonl" if run_id else "refactor_log.jsonl")
+
+
+def worker_log_path(main_log: Path, index: int) -> Path:
+    return main_log.with_name(f"{main_log.stem}_w{index}.jsonl")
+
+
+def worker_logs(main_log: Path) -> list[Path]:
+    """Logs parciales de los workers de `main_log`, sin los de otras ejecuciones."""
+    return sorted(main_log.parent.glob(f"{main_log.stem}_w[0-9]*.jsonl"))
+
+
+def forget(path: Path, projects: set[str] | None = None) -> None:
+    """Borra del log lo registrado sobre unos proyectos (None = el log entero)."""
+    if not path.exists():
+        return
+    if projects is None:
+        path.unlink()
+        return
+    kept = [e for e in read_log(path) if e.get("project") not in projects]
+    path.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in kept),
+                    encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Configuración con la que se generó un log
+# ---------------------------------------------------------------------------
+
+# Parámetros que cambian el resultado: dos ejecuciones con valores distintos no se
+# pueden mezclar en un mismo log.
+RESULT_SETTINGS = {"cyclo_penalty": "λ", "max_cyclo_delta_pct": "límite de ciclomática (%)",
+                   "seed": "semilla", "mode": "modo", "model": "modelo",
+                   "temperature": "temperatura", "reasoning_effort": "reasoning_effort"}
+
+
+def last_run_config(entries: list[dict]) -> dict | None:
+    """Cabecera de la última ejecución real (los dry-run no dejan resultados)."""
+    configs = [e for e in entries if event_of(e) == RUN_CONFIG and not is_dry_run(e)]
+    return configs[-1] if configs else None
+
+
+def config_differences(previous: dict, current: dict) -> list[str]:
+    """Parámetros que cambian el resultado y no coinciden, listos para mostrar."""
+    return [f"{label}: {previous.get(key)} en el log, {current.get(key)} ahora"
+            for key, label in RESULT_SETTINGS.items() if previous.get(key) != current.get(key)]
 
 
 # ---------------------------------------------------------------------------
@@ -87,6 +154,23 @@ def event_of(entry: dict) -> str:
     if "candidate_cc" in entry or "valid" in entry:
         return CANDIDATE
     return FILTER  # v1: aviso del límite de ciclomática, sin estado ni candidato
+
+
+def is_dry_run(entry: dict) -> bool:
+    """True si la entrada es de un --dry-run: no cambió nada en la copia de trabajo.
+
+    Los logs anteriores solo lo indicaban en `decision`, con el estado `kept`.
+    """
+    return bool(entry.get("dry_run")) or entry.get("decision") == "kept(dry-run)"
+
+
+def without_dry_runs(entries: list[dict]) -> list[dict]:
+    """Entradas de las ejecuciones reales; las de los dry-run no son resultados.
+
+    Si el log solo contiene dry-run se devuelve entero, para poder consultarlo.
+    """
+    real = [e for e in entries if not is_dry_run(e)]
+    return real if any(event_of(e) == DECISION for e in real) else entries
 
 
 def llm_call_ok(entry: dict) -> bool:
@@ -150,7 +234,9 @@ def summarize(entries: list[dict], cc_threshold: int = 15,
     `candidate_cc`) y los métodos por su última decisión. Con `reference` se
     cuenta además cuántos candidatos válidos son idénticos (misma salida y
     timestamp) a los de otro log, lo que delata logs derivados de otra ejecución.
+    Las entradas de un dry-run no cuentan si el log tiene además ejecuciones reales.
     """
+    entries = without_dry_runs(entries)
     events = Counter(event_of(e) for e in entries)
     valid = valid_candidates(entries)
     pairs = {(e.get("project"), e.get("file"), e.get("start_line"), e.get("technique"))

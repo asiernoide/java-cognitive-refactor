@@ -2,13 +2,15 @@
 
 import json
 import os
+import sys
 import unittest
 from collections import Counter
 from unittest import mock
 
 import run_parallel as parallel
 from lib import progress_monitor as monitor
-from tests.support import TempDirTestCase
+from lib import refactor_log
+from tests.support import TempDirTestCase, captured_output
 
 
 class ProjectDistributionTests(TempDirTestCase):
@@ -55,9 +57,67 @@ class MergeLogsTests(TempDirTestCase):
         self.assertEqual(merged, ["previa", "a", "b", "c"])
         self.assertEqual(list(self.tmp.glob("refactor_log_w*.jsonl")), [])
 
+    def test_each_run_merges_only_its_own_workers(self):
+        self.write("refactor_log_w0.jsonl", [{"id": "por defecto"}])
+        self.write("refactor_log_lambda_1_w0.jsonl", [{"id": "lambda"}])
+        main_log = refactor_log.log_path(self.tmp, "lambda_1")
+        self.assertEqual(parallel.merge_worker_logs(main_log), 1)
+        self.assertEqual(json.loads(main_log.read_text(encoding="utf-8")), {"id": "lambda"})
+        self.assertTrue((self.tmp / "refactor_log_w0.jsonl").exists())
+        self.assertEqual(parallel.merge_worker_logs(), 1)
+        self.assertTrue(main_log.exists())
+
     def test_nothing_to_merge(self):
         self.assertEqual(parallel.merge_worker_logs(), 0)
         self.assertFalse((self.tmp / "refactor_log.jsonl").exists())
+
+
+class LauncherTests(TempDirTestCase):
+    """main(): qué se lanza en cada worker, sin arrancar el bucle."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("a", "b"):
+            (self.tmp / "projects" / name).mkdir(parents=True)
+        (self.tmp / "data").mkdir()
+        for name, value in {"DATA": self.tmp / "data", "PROJECTS": self.tmp / "projects",
+                            "MAIN_LOG": self.tmp / "data" / "refactor_log.jsonl"}.items():
+            patcher = mock.patch.object(parallel, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def launch(self, *args) -> list[list[str]]:
+        with mock.patch.object(sys, "argv", ["run_parallel.py", *args]), \
+                mock.patch.object(parallel, "launch_worker") as launch, captured_output():
+            launch.return_value.returncode = 0
+            parallel.main()
+        return [call.args[0] for call in launch.call_args_list]
+
+    @staticmethod
+    def option(cmd, name):
+        return cmd[cmd.index(name) + 1]
+
+    def test_workers_share_the_run_id_and_have_their_own_log(self):
+        commands = self.launch("-n", "2", "--run-id", "lambda_0")
+        self.assertEqual([self.option(c, "--project") for c in commands], ["a", "b"])
+        self.assertEqual({self.option(c, "--run-id") for c in commands}, {"lambda_0"})
+        self.assertEqual({self.option(c, "--resume") for c in commands},
+                         {str(self.tmp / "data" / "refactor_log_lambda_0.jsonl")})
+        self.assertEqual([os.path.basename(self.option(c, "--log")) for c in commands],
+                         ["refactor_log_lambda_0_w0.jsonl", "refactor_log_lambda_0_w1.jsonl"])
+
+    def test_another_configuration_stops_before_deleting_or_launching(self):
+        log = self.tmp / "data" / "refactor_log.jsonl"
+        log.write_text("".join(json.dumps(e) + "\n" for e in [
+            {"event": "run_config", "cyclo_penalty": 99.0},
+            {"event": "decision", "project": "a", "status": "kept"},
+            {"event": "decision", "project": "b", "status": "kept"}]), encoding="utf-8")
+        before = log.read_text(encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            self.launch("--fresh", "--projects", "a")
+        self.assertEqual(log.read_text(encoding="utf-8"), before)
+        self.assertEqual(len(self.launch("--fresh")), 2)
+        self.assertFalse(log.exists())
 
 
 class ProgressMonitorTests(TempDirTestCase):

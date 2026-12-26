@@ -4,7 +4,7 @@ Panel de progreso en una terminal aparte, activado por la variable SHOW_TERMINAL
 Cuando `SHOW_TERMINAL` es verdadero, `run_parallel.py` o `refactor_loop.py` llaman
 a `maybe_launch_terminal`, que abre una consola nueva ejecutando este módulo. El
 panel se refresca cada pocos segundos, agrega los logs de los workers
-(`<DATA_DIR>/refactor_log_w*.jsonl`) o, en ejecución secuencial, el log principal,
+(`<log principal>_w<N>.jsonl`) o, en ejecución secuencial, el log principal,
 y se cierra cuando el proceso vigilado (PID) termina.
 
 Uso directo (normalmente lo lanza el propio pipeline):
@@ -77,7 +77,7 @@ def run(pid: int, data_dir: Path, main_log: Path, stdout_log: Path | None) -> No
     polls = 0
 
     while True:
-        worker_logs = sorted(data_dir.glob("refactor_log_w*.jsonl"))
+        worker_logs = sorted(data_dir.glob(f"{main_log.stem}_w[0-9]*.jsonl"))
         total = kept = 0
         detail: list[str] = []
         if worker_logs:

@@ -110,6 +110,14 @@ class TrainingDatasetTests(TempDirTestCase):
         self.assertEqual(labels, {("A.java", 10): 1, ("A.java", 20): 0, ("B.java", 5): 0})
         self.assertEqual(dataset.loc[0, "refactor_lambda_map"], 1)
 
+    def test_dry_runs_are_not_results(self):
+        methods = {"p": [{"file": "A.java", "method_start_line": 10},
+                         {"file": "A.java", "method_start_line": 20}]}
+        entry = {"project": "p", "file": "A.java", "technique": "refactor_lambda_map"}
+        log = [{**entry, "start_line": 10, "status": "kept_dry_run", "dry_run": True},
+               {**entry, "start_line": 20, "status": "kept", "decision": "kept(dry-run)"}]  # v1
+        self.assertEqual(int(self.build(log, methods)[TARGETS].sum().sum()), 0)
+
     def test_at_most_one_technique_per_method(self):
         methods = {"p": [{"file": "A.java", "method_start_line": 10}]}
         log = [{"project": "p", "file": "A.java", "start_line": 10, "status": "kept",

@@ -49,6 +49,31 @@ class WorkspaceTests(TempDirTestCase):
         self.assertEqual(self.ensure()["alpha"], copy)
         self.assertEqual(commit_subjects(copy)[0], "refactor: prueba")
 
+    def test_a_fresh_copy_starts_from_the_project_and_keeps_old_refactors_in_a_branch(self):
+        for name in ("alpha", "beta"):   # con y sin historial git en el proyecto
+            with self.subTest(project=name):
+                if name == "alpha":
+                    init_repo(self.projects / name)
+                copy = self.ensure(only=[name])[name]
+                (copy / SOURCE).write_text("class A { int refactored; }\n", encoding="utf-8")
+                with captured_output():
+                    workspace.git_commit(copy, "refactor: prueba")
+                (copy / "basura.txt").write_text("resto de otra ejecución", encoding="utf-8")
+
+                with captured_output():
+                    pairs = workspace.ensure_workspace(str(self.projects), str(self.work),
+                                                       only=[name], fresh=True)
+                self.assertEqual(pairs, [(name, copy)])
+                self.assertEqual((copy / SOURCE).read_text(encoding="utf-8"),
+                                 (self.projects / name / SOURCE).read_text(encoding="utf-8"))
+                self.assertFalse((copy / "basura.txt").exists())
+                self.assertTrue(is_clean(copy))
+                self.assertEqual(len(commit_subjects(copy)), 1)
+                branch = git(copy, "branch", "--list", "previa/*", "--format=%(refname:short)").strip()
+                self.assertEqual(git(copy, "log", "-1", "--format=%s", branch).strip(),
+                                 "refactor: prueba")
+        self.assertEqual({p.name for p in self.work.iterdir()}, {"alpha", "beta"})
+
     def test_only_selected_projects(self):
         self.assertEqual(set(self.ensure(only=["beta"])), {"beta"})
         self.assertFalse((self.work / "alpha").exists())
