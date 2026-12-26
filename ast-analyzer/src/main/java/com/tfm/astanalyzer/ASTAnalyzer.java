@@ -1,5 +1,7 @@
 package com.tfm.astanalyzer;
 
+import com.github.javaparser.ParseProblemException;
+import com.github.javaparser.ParserConfiguration;
 import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.Node;
@@ -14,6 +16,7 @@ import com.github.javaparser.ast.expr.ConditionalExpr;
 import com.github.javaparser.ast.expr.LambdaExpr;
 import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
+import com.github.javaparser.ast.expr.SwitchExpr;
 import com.github.javaparser.ast.stmt.ReturnStmt;
 import com.github.javaparser.ast.stmt.TryStmt;
 import com.github.javaparser.ast.stmt.SwitchStmt;
@@ -26,7 +29,6 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -61,6 +63,34 @@ import java.util.stream.Stream;
  */
 public class ASTAnalyzer {
 
+    /**
+     * Niveles de lenguaje con los que se intenta leer un fichero, por orden.
+     *
+     * Sin fijarlo, JavaParser usa Java 11 y rechaza el fichero ENTERO si contiene un
+     * record, una switch expression, un instanceof con patrón o un text block. Los
+     * niveles anteriores a Java 17 solo sirven de respaldo: JavaParser prohíbe usar
+     * como identificador `sealed` y `permits` (desde 17) y `record` como nombre de clase
+     * (desde 16), que es código válido y aparece en proyectos reales (p. ej. Tomcat).
+     */
+    private static final List<ParserConfiguration.LanguageLevel> LANGUAGE_LEVELS = List.of(
+            ParserConfiguration.LanguageLevel.JAVA_17,
+            ParserConfiguration.LanguageLevel.JAVA_16,
+            ParserConfiguration.LanguageLevel.JAVA_11);
+
+    /** Parsea un fichero; si ningún nivel lo acepta, lanza el error del nivel más alto. */
+    static CompilationUnit parse(Path file) throws IOException {
+        ParseProblemException error = null;
+        for (ParserConfiguration.LanguageLevel level : LANGUAGE_LEVELS) {
+            StaticJavaParser.getParserConfiguration().setLanguageLevel(level);
+            try {
+                return StaticJavaParser.parse(file);
+            } catch (ParseProblemException e) {
+                if (error == null) error = e;
+            }
+        }
+        throw error;
+    }
+
     public static void main(String[] args) {
         // Modo escaneo de proyecto: detección local de métodos complejos.
         if (args.length >= 2 && args[0].equals("scan")) {
@@ -89,7 +119,7 @@ public class ASTAnalyzer {
         String anchor = args[1];
 
         try {
-            CompilationUnit cu = StaticJavaParser.parse(new FileInputStream(filePath));
+            CompilationUnit cu = parse(Path.of(filePath));
 
             Optional<CallableDeclaration<?>> method = isInteger(anchor)
                     ? findByLine(cu, Integer.parseInt(anchor))
@@ -227,7 +257,7 @@ public class ASTAnalyzer {
 
     private static void scanFile(Path root, Path file, int threshold, Gson gson, List<JsonObject> results) {
         try {
-            CompilationUnit cu = StaticJavaParser.parse(file.toFile());
+            CompilationUnit cu = parse(file);
             for (CallableDeclaration<?> c : collectCallables(cu)) {
                 if (getBody(c).isEmpty()) continue;
                 if (isExcludedScope(c)) continue; // método de clase anónima/local (no lo reporta S3776)
@@ -297,11 +327,13 @@ public class ASTAnalyzer {
             return true; // método del cuerpo de una constante de enum
         }
         // Subir hasta la declaración de tipo contenedora más próxima: si está
-        // dentro de un método (clase local) el método queda excluido.
+        // dentro de un método (clase o record local) el método queda excluido.
         Node n = parent;
         while (n != null) {
             if (n instanceof TypeDeclaration<?> td) {
-                return td.getParentNode().orElse(null) instanceof LocalClassDeclarationStmt;
+                Node container = td.getParentNode().orElse(null);
+                return container instanceof LocalClassDeclarationStmt
+                        || container instanceof LocalRecordDeclarationStmt;
             }
             if (n instanceof ObjectCreationExpr oce && oce.getAnonymousClassBody().isPresent()) {
                 return true;
@@ -613,9 +645,7 @@ public class ASTAnalyzer {
         }
 
         // switch: cada case con etiqueta cuenta como una rama
-        for (SwitchEntry entry : method.findAll(SwitchEntry.class)) {
-            if (!entry.getLabels().isEmpty()) count++;
-        }
+        count += countSwitchCases(method);
 
         // catch
         count += method.findAll(CatchClause.class).size();
@@ -792,7 +822,8 @@ public class ASTAnalyzer {
                 !body.findAll(WhileStmt.class).isEmpty()     ||
                 !body.findAll(DoStmt.class).isEmpty()        ||
                 !body.findAll(TryStmt.class).isEmpty()       ||
-                !body.findAll(SwitchStmt.class).isEmpty();
+                !body.findAll(SwitchStmt.class).isEmpty()    ||
+                !body.findAll(SwitchExpr.class).isEmpty();
 
         return !hasNestedControl;
     }
@@ -934,19 +965,15 @@ public class ASTAnalyzer {
 
     // -------------------------------------------------------------------------
     // CONTEO DE CASE EN SWITCH
-    // Cuenta todos los case (con etiqueta) en todos los switch del método.
+    // Cuenta todos los case (sin default) de todos los switch del método, sean
+    // sentencias o expresiones. Se cuenta cada palabra `case`, no cada constante:
+    // `case 1, 2 ->` suma 1, igual que en el ComplexityVisitor de sonar-java.
+    // Es la única fuente de los case de branch_count, switch_case_count y la
+    // ciclomática, para que las tres métricas coincidan.
     // -------------------------------------------------------------------------
 
     private static int countSwitchCases(CallableDeclaration<?> method) {
-        int count = 0;
-        for (SwitchStmt sw : method.findAll(SwitchStmt.class)) {
-            for (SwitchEntry entry : sw.getEntries()) {
-                if (!entry.getLabels().isEmpty()) {
-                    count++;
-                }
-            }
-        }
-        return count;
+        return method.findAll(SwitchEntry.class, entry -> !entry.getLabels().isEmpty()).size();
     }
 
     // -------------------------------------------------------------------------

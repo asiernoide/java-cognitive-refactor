@@ -4,11 +4,20 @@ Métricas estructurales calculadas por `ast-analyzer.jar` para cada método Java
 
 Además, calcula la `cognitive_complexity` replicando el algoritmo de Cognitive Complexity de SonarSource (ver [README — Complejidad cognitiva local](../README.md#complejidad-cognitiva-local)).
 
+## Sintaxis admitida
+
+El analizador lee código hasta **Java 17**. Si un fichero no se puede leer con ese nivel, lo reintenta con Java 16 y Java 11, porque JavaParser prohíbe usar como identificador `sealed`, `permits` y `record`, que en Java son nombres válidos y aparecen en proyectos reales.
+
+Una **switch expression** (`x = switch (k) { case 1 -> …; }`) se trata así:
+
+- sus `case` cuentan en `switch_case_count`, `branch_count` y `cyclomatic_complexity`, igual que los de una sentencia `switch`. Cuenta cada palabra `case`, no cada constante: `case 1, 2 ->` suma 1;
+- **no suma `cognitive_complexity`** ni aumenta el anidamiento de lo que contiene. Es lo que hace la regla `java:S3776`: el `CognitiveComplexityVisitor` de sonar-java solo trata la sentencia `switch` (comprobado de la versión 6.15 a la 9.0).
+
 ## Alcance del escaneo (`scan`)
 
 Para replicar la regla `java:S3776` de SonarQube, el modo `scan` **no incluye**:
 
-- métodos declarados dentro de **clases anónimas o locales** (su complejidad sí se contabiliza dentro del método contenedor);
+- métodos declarados dentro de **clases anónimas o locales**, incluidos los `record` locales (su complejidad sí se contabiliza dentro del método contenedor);
 - métodos `equals` y `hashCode` ([SONARJAVA-4335](https://github.com/SonarSource/sonar-java/commit/85a99860ef908cb028fbbce48b3c31fe6acd41db)).
 
 De este modo, el conjunto de métodos detectados coincide con el que SonarQube reportaría como issues.
@@ -42,12 +51,12 @@ De este modo, el conjunto de métodos detectados coincide con el que SonarQube r
 
 | Métrica | Tipo | Descripción |
 |---|---|---|
-| `branch_count` | int | Número total de ramas en el método: cada `if`, cada `else`, cada `case` de un switch y cada `catch`. Indica la complejidad de flujo independientemente de su profundidad. |
+| `branch_count` | int | Número total de ramas en el método: cada `if`, cada `else`, cada `case` de un `switch` (sentencia o expresión) y cada `catch`. Indica la complejidad de flujo independientemente de su profundidad. |
 | `max_if_nesting` | int | Máxima profundidad alcanzada por `if` anidados dentro de otros `if`. Un `else-if` en cadena plana no incrementa la profundidad. Valor 3 o superior suele indicar código difícil de seguir. |
 | `try_catch_count` | int | Número de bloques `try/catch` en el método. Cada bloque es una sección autocontenida candidata natural a **Extract Method**. Dos o más bloques `try/catch` son un indicador muy fuerte. |
 | `cyclomatic_complexity` | int | Complejidad ciclomática de McCabe: `1 + puntos de decisión`. Puntos de decisión: `if`, `while`, `do`, `for`, `foreach`, `case` (sin `default`), `catch`, ternario (`?:`) y cada operador `&&`/`\|` (cada operador cuenta 1, sin colapsar cadenas). Complementa a la CC: permite medir si un refactor reduce la complejidad cognitiva a costa de otras métricas. |
 | `method_invocations` | int | Número de llamadas a métodos dentro del método (proxy de trabajo/allocaciones). Útil para comparar antes/después de un refactor. |
-| `switch_case_count` | int | Número total de etiquetas `case` en todos los bloques `switch` del método. Un `switch` con 5+ casos sugiere **Extract Method** (cada caso a su propio método) o **Replace Conditional with Polymorphism**. |
+| `switch_case_count` | int | Número total de etiquetas `case` en todos los `switch` del método, sean sentencias o expresiones. Un `switch` con 5+ casos sugiere **Extract Method** (cada caso a su propio método) o **Replace Conditional with Polymorphism**. |
 
 ---
 
