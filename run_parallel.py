@@ -25,7 +25,8 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from lib import ast_analyzer, config, progress_monitor, refactor_log  # noqa: E402
+from lib import (ast_analyzer, config, llm_client, progress_monitor, refactor_log,  # noqa: E402
+                 run_log)
 
 
 def labelled_methods(classified_dataset: Path) -> dict[str, int]:
@@ -80,14 +81,11 @@ def launch_worker(cmd: list[str], env: dict[str, str]) -> subprocess.Popen:
     return subprocess.Popen(cmd, cwd=str(ROOT), env=env)
 
 
-def check_config(args, log: Path, selected: set[str] | None) -> None:
+def check_config(cfg: config.Config, args, log: Path, selected: set[str] | None) -> None:
     """Se detiene si el log se generó con otra configuración, antes de tocar nada."""
-    import refactor_loop  # aquí para que importar este módulo no cargue el bucle
-
-    settings = argparse.Namespace(run_id=args.run_id, project=args.projects,
-                                  limit=args.limit, dry_run=args.dry_run)
-    current = refactor_loop.run_config(refactor_loop.llm_client.LLMClient(), settings)
-    conflict = refactor_loop.check_resume_config(log, current, selected, args.fresh)
+    current = run_log.run_config(cfg, llm_client.LLMClient(cfg=cfg), args.run_id, selected,
+                                 args.limit, args.dry_run)
+    conflict = run_log.resume_conflict(log, current, selected, args.fresh)
     if conflict:
         sys.exit(f"ERROR: {conflict}")
 
@@ -121,7 +119,7 @@ def main():
 
     merged = merge_worker_logs(main_log)
     if not args.dry_run and not args.force_resume:
-        check_config(args, Path(args.resume) if args.resume else main_log, selected)
+        check_config(cfg, args, Path(args.resume) if args.resume else main_log, selected)
     if args.fresh and not args.dry_run:
         refactor_log.forget(main_log, selected)
         print("[fresh] log reiniciado")

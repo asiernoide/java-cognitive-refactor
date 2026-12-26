@@ -26,8 +26,8 @@ from pathlib import Path
 
 from lib import ast_analyzer as ast
 from lib import candidates, config, refactor_log
+from lib.java_source import extract_source
 from lib.techniques import NAMES, TARGETS
-from refactor_loop import extract_source
 from validate_refactors import Refactor, read_refactors
 
 

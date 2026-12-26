@@ -21,7 +21,8 @@ from unittest import mock
 import pandas as pd
 
 import refactor_loop as rl
-from lib import lambda_rescoring, refactor_log
+from lib import lambda_rescoring, refactor_log, scoring
+from lib.techniques import TARGETS
 from tests.support import (FIXTURES, JAR, FakeLLMServer, Reply, TempDirTestCase,
                            captured_output, commit_subjects, git, init_repo, is_clean, line_of,
                            requires_git, requires_java, rmtree)
@@ -126,7 +127,8 @@ class FakeRefactorLLM:
         if batch is not None:
             return self._batch(batch)
         technique = EXTRACT if "response_format" in request else None
-        out = self.rewrite(self._record("single", method_name(java_source(user)), technique, None))
+        out = self.rewrite(self._record("single", method_name(java_source(user)), technique,
+                                        previous_error(user)))
         if out is HTTP_500:
             return Reply(status=500)
         if out is None:
@@ -171,6 +173,11 @@ def batch_payload(text):
     return data if isinstance(data, dict) and isinstance(data.get("methods"), list) else None
 
 
+def previous_error(text):
+    """Error del intento anterior en una petición individual (va detrás del código)."""
+    return text.rpartition("```")[2].strip() or None
+
+
 def java_source(text):
     match = re.search(r"```java\s*\n(.*?)```", text, re.S)
     return match.group(1) if match else text
@@ -210,11 +217,8 @@ def method_block(text, name):
 
 
 class LoopHarness:
-    """Proyecto de ejemplo, copia de trabajo y LLM simulado para ejecutar el bucle.
-
-    Es el único punto de la suite que conoce los nombres de configuración de
-    refactor_loop: si el bucle se reorganiza, solo hay que actualizar run().
-    """
+    """Proyecto de ejemplo, copia de trabajo y LLM simulado para ejecutar el bucle. La
+    configuración llega por variables de entorno, como en una ejecución real."""
 
     def __init__(self, root: Path, add_cleanup, rewrite, labels, unusable_batches=False):
         self.root = root
@@ -236,25 +240,21 @@ class LoopHarness:
     def add_row(self, line, techniques, name=None):
         self.lines[line] = name or f"line{line}"
         self.rows.append({"project": PROJECT, "file": REL_FILE, "method_start_line": line,
-                          **{t: int(t in techniques) for t in rl.TARGETS}})
+                          **{t: int(t in techniques) for t in TARGETS}})
 
-    def run(self, *cli_args, mode="stream", cyclo_penalty=1.0):
+    def run(self, *cli_args, mode="stream", cyclo_penalty=1.0, **settings):
         pd.DataFrame(self.rows).to_csv(self.dataset, index=False)
-        config = {
-            "DATA_DIR": self.root,
-            "PROJECTS_DIR": str(self.projects), "WORK_DIR": str(self.work),
-            "CLASSIFIED_DATASET": self.dataset, "LOG_PATH": self.log,
-            "REFACTOR_MODE": mode, "CYCLO_PENALTY": float(cyclo_penalty),
-            "MAX_CYCLO_DELTA_PCT": 0.0, "RUN_TESTS": "never", "RNG": random.Random(42),
-            "REFACTOR_BATCH_RETRIES": 2, "REFACTOR_STREAM_FALLBACK": True,
-            "REFACTOR_BATCH_MAX_METHODS": 3, "REFACTOR_BATCH_OUTPUT_BUDGET": 10 ** 6,
+        env = {
+            "DATA_DIR": self.root, "PROJECTS_DIR": self.projects, "WORK_DIR": self.work,
+            "CLASSIFIED_DATASET": self.dataset, "LLM_BASE_URL": self.server.base_url,
+            "REFACTOR_MODE": mode, "REFACTOR_CYCLO_PENALTY": cyclo_penalty,
+            "REFACTOR_BATCH_RETRIES": 2, "REFACTOR_STREAM_FALLBACK": 1,
+            "REFACTOR_BATCH_MAX_METHODS": 3, "REFACTOR_BATCH_OUTPUT_BUDGET": 10 ** 6, **settings,
         }
         argv = ["refactor_loop.py", "--quiet", *cli_args]
         with contextlib.ExitStack() as stack:
-            for name, value in config.items():
-                stack.enter_context(mock.patch.object(rl, name, value))
             stack.enter_context(mock.patch.object(rl.ast, "JAVA_ANALYZER_JAR", str(JAR)))
-            stack.enter_context(mock.patch.dict("os.environ", {"LLM_BASE_URL": self.server.base_url}))
+            stack.enter_context(mock.patch.dict("os.environ", {k: str(v) for k, v in env.items()}))
             stack.enter_context(mock.patch("time.sleep"))  # esperas entre reintentos
             stack.enter_context(mock.patch.object(sys, "argv", argv))
             self.output = stack.enter_context(captured_output())
@@ -441,9 +441,10 @@ class DecisionTests(SharedRunsTestCase):
                 # stripAll cambia la firma.
                 self.assertEqual(summary["valid_candidate_rows"], 2)
                 self.assertEqual(summary["rows_with_candidate_cc"], 2)
-                # En batch, los que fallan se reintentan y cada intento deja su fila.
+                # Los que fallan se reintentan (dos veces) y cada intento deja su fila; en
+                # batch hay además un último intento individual.
                 invalid = summary["invalid_candidate_rows"]
-                self.assertEqual(invalid, 2) if mode == "stream" else self.assertGreater(invalid, 2)
+                self.assertEqual(invalid, {"stream": 2 * 3, "batch": 2 * 4}[mode])
                 self.assertEqual(summary["status_kept"], 1)
                 self.assertEqual(summary["methods"], len(MIXED_LABELS))
 
@@ -458,7 +459,24 @@ class DecisionTests(SharedRunsTestCase):
         stream, batch = self.runs["stream"], self.runs["batch"]
         self.assertEqual(stream.work_text(), batch.work_text())
         for name in MIXED_LABELS:
-            self.assertEqual(stream.status(name) == ACCEPTED, batch.status(name) == ACCEPTED, name)
+            self.assertEqual(stream.status(name), batch.status(name), name)
+
+    def test_stream_and_batch_retry_and_log_in_the_same_way(self):
+        def attempts(run, name):
+            """Cada intento: petición (inicial o reintento), resultado y motivo."""
+            return [(e["origin"].endswith("_retry"), e["valid"], e.get("reason"))
+                    for e in run.method_entries(name)
+                    if e["event"] == refactor_log.CANDIDATE and e["origin"] != "stream_fallback"]
+
+        stream, batch = self.runs["stream"], self.runs["batch"]
+        for name in ("trimAll", "upperAll", "stripAll"):
+            self.assertEqual(attempts(stream, name), attempts(batch, name), name)
+        self.assertEqual([retry for retry, _valid, _reason in attempts(stream, "stripAll")],
+                         [False, True, True])
+        fields = [{e["event"]: set(e) - {"retry", "methods", "start_lines", "technique", "file",
+                                         "start_line", "signature", "tokens"}
+                   for e in run.entries()} for run in (stream, batch)]
+        self.assertEqual(*fields)
 
 
 @requires_java
@@ -537,9 +555,8 @@ class AddedCodeTests(HarnessMixin, TempDirTestCase):
                 run = self.harness(lambda call: (main, helpers + [extra]),
                                    {"countNonEmpty": [EXTRACT]}).run()
                 self.assertEqual(run.status("countNonEmpty"), "no_valid_candidate")
-                rejected, = run.events("candidate")
-                self.assertFalse(rejected["valid"])
-                self.assertRegex(rejected["reason"], "métodos nuevos|ya existen")
+                self.assertFalse(any(e["valid"] for e in run.events("candidate")))
+                self.assertRegex(run.events("candidate")[0]["reason"], "métodos nuevos|ya existen")
 
     def test_a_candidate_cannot_damage_the_rest_of_the_class(self):
         # Cierra la clase antes de tiempo: parsea, pero el resto de métodos cambian de clase.
@@ -603,15 +620,16 @@ class RobustnessTests(HarnessMixin, TempDirTestCase):
                 self.assertEqual(requested, [{"trimAll"}, {"upperAll"}, {"lowerAll"}])
                 self.assertEqual(run.status("untouched"), "no_technique")
 
-    def test_batch_retries_send_the_error_back_to_the_llm(self):
+    def test_retries_send_the_error_back_to_the_llm(self):
         def rewrite(call):
             return None if call.attempt == 0 else TRIM_WITH_STREAMS
 
-        run = self.harness(rewrite, {"trimAll": [MAP]}).run(mode="batch")
-        self.assertEqual(run.status("trimAll"), ACCEPTED)
-        retries = [c for c in run.llm.calls if c.kind == "batch" and c.attempt > 0]
-        self.assertTrue(retries)
-        self.assertTrue(all(c.error for c in retries))
+        for mode in ("stream", "batch"):
+            with self.subTest(mode=mode):
+                run = self.harness(rewrite, {"trimAll": [MAP]}).run(mode=mode)
+                self.assertEqual(run.status("trimAll"), ACCEPTED)
+                self.assertEqual([bool(c.error) for c in run.llm.calls], [False, True])
+                self.assertEqual([e["retry"] for e in run.events("llm_call")], [False, True])
 
     def test_methods_not_found_are_not_logged_as_valid(self):
         for mode in ("stream", "batch"):
@@ -686,8 +704,33 @@ class RobustnessTests(HarnessMixin, TempDirTestCase):
         truncated = TRIM_WITH_STREAMS[:TRIM_WITH_STREAMS.rindex("}")]
         run = self.harness(lambda call: truncated, {"trimAll": [MAP]}).run()
         self.assertNotEqual(run.status("trimAll"), ACCEPTED)
-        candidate, = run.events("candidate")
-        self.assertIn("no parsea", candidate["reason"])
+        self.assertIn("no parsea", run.events("candidate")[0]["reason"])
+
+    def test_an_answer_with_the_wrong_types_is_rejected(self):
+        for answer in ({"main_method": ["x"]}, {"main_method": TRIM_WITH_STREAMS, "new_methods": [{}]},
+                       {"main_method": TRIM_WITH_STREAMS, "new_methods": "x"}):
+            with self.subTest(answer=answer):
+                run = self.harness(None, {"trimAll": [EXTRACT]})
+                run.server.responder = lambda request: json.dumps(answer)
+                run.run()
+                self.assertEqual(run.status("trimAll"), "no_valid_candidate")
+                self.assertIn("formato", run.events("candidate")[0]["reason"])
+
+    def test_the_status_tells_no_answer_from_a_bad_answer(self):
+        for mode in ("stream", "batch"):
+            for answer, status in ((HTTP_500, "llm_error"), (None, "no_valid_candidate")):
+                with self.subTest(mode=mode, status=status):
+                    run = self.harness(lambda call: answer, {"trimAll": [EXTRACT]})
+                    if answer is None:
+                        run.server.responder = lambda request: json.dumps({"main_method": "", "refactors": []})
+                    run.run(mode=mode)
+                    self.assertEqual(run.status("trimAll"), status)
+
+    def test_a_missing_dataset_is_an_error(self):
+        run = self.harness(None, {"trimAll": [MAP]})
+        with self.assertRaisesRegex(SystemExit, "dataset clasificado"):
+            run.run(CLASSIFIED_DATASET=self.tmp / "no_existe.csv")
+        self.assertFalse(run.work.exists())
 
     def test_a_truncated_batch_is_split_and_the_reason_logged(self):
         """Repetir el mismo lote se volvería a truncar: se parte (#12)."""
@@ -721,14 +764,6 @@ class RobustnessTests(HarnessMixin, TempDirTestCase):
         failed = [e for e in run.events("llm_call") if not e["ok"]]
         self.assertTrue(failed)
         self.assertEqual({e["tokens"] for e in failed}, {15})
-
-    def test_batch_retries_are_logged_as_llm_calls(self):
-        def rewrite(call):
-            return None if call.attempt == 0 else TRIM_WITH_STREAMS
-
-        run = self.harness(rewrite, {"trimAll": [MAP]}).run(mode="batch")
-        calls = [e for e in run.entries() if e["event"] == refactor_log.LLM_CALL]
-        self.assertEqual([e["retry"] for e in calls], [False, True])
 
     def test_unusable_batch_responses_fall_back_to_single_requests(self):
         run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]},
@@ -909,9 +944,9 @@ class SourceOfTruthTests(HarnessMixin, TempDirTestCase):
 
     def test_each_commit_only_touches_the_file_of_the_method(self):
         run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]})
-        run.run("--dry-run")
-        with mock.patch.object(rl, "_maybe_baseline_tests",
-                               lambda project, path, dry: (path / "report.txt").write_text("x") and None):
+        # un build que deja un fichero en la copia al pasar los tests del proyecto
+        with mock.patch.object(rl.Loop, "_baseline_tests",
+                               lambda self, project, path: (path / "report.txt").write_text("x") and None):
             run.run()
         self.assertEqual(run.status("trimAll"), ACCEPTED)
         self.assertEqual(git(run.work_repo, "show", "--name-only", "--format=", "HEAD").split(),
@@ -919,31 +954,30 @@ class SourceOfTruthTests(HarnessMixin, TempDirTestCase):
 
 
 class ScoringTests(unittest.TestCase):
-    """La regla de selección documentada, sin LLM ni Java."""
+    """Regla de selección con candidatos sintéticos (λ = 1)."""
 
-    def setUp(self):
-        for name, value in {"CYCLO_PENALTY": 1.0, "RNG": random.Random(42)}.items():
-            patcher = mock.patch.object(rl, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-
-    @staticmethod
-    def candidate(name, cc, cyclo):
-        return {"technique": name, "cc": cc, "cyclo": cyclo}
+    def select(self, *candidates, base_cyclo=5, rng=None):
+        found = [{"technique": t, "cc": cc, "cyclo": cyclo} for t, cc, cyclo in candidates]
+        best, value = scoring.select_best(found, 10, base_cyclo, 1.0, rng or random.Random(42))
+        return best["technique"], value
 
     def test_highest_penalised_score_wins(self):
-        best, value = rl.select_best([self.candidate("a", 2, 9), self.candidate("b", 4, 3)],
-                                     base_cc=10, base_cyclo=3)
-        self.assertEqual((best["technique"], value), ("b", 6))
+        self.assertEqual(self.select(("a", 2, 9), ("b", 4, 3), base_cyclo=3), ("b", 6))
 
     def test_ties_prefer_the_lower_cyclomatic_complexity(self):
-        best, _ = rl.select_best([self.candidate("a", 5, 4), self.candidate("b", 5, 2)],
-                                 base_cc=10, base_cyclo=5)
-        self.assertEqual(best["technique"], "b")
+        self.assertEqual(self.select(("a", 5, 4), ("b", 5, 2))[0], "b")
 
     def test_cyclomatic_decreases_are_not_rewarded(self):
-        _, value = rl.select_best([self.candidate("a", 8, 1)], base_cc=10, base_cyclo=5)
-        self.assertEqual(value, 2)
+        self.assertEqual(self.select(("a", 8, 1))[1], 2)
+
+    def test_exact_ties_depend_only_on_the_seed_and_the_method(self):
+        def winner(seed, line):
+            rng = scoring.method_rng(seed, ("p", "A.java", line))
+            return self.select(("a", 5, 4), ("b", 5, 4), rng=rng)[0]
+        winners = [winner(42, line) for line in range(50)]
+        self.assertEqual(set(winners), {"a", "b"})
+        self.assertEqual(winners[::-1], [winner(42, line) for line in reversed(range(50))])
+        self.assertNotEqual(winners, [winner(7, line) for line in range(50)])
 
 
 if __name__ == "__main__":

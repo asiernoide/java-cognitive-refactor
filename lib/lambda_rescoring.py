@@ -26,7 +26,6 @@ Uso:
 """
 
 import argparse
-import random
 from pathlib import Path
 
 import pandas as pd
@@ -88,15 +87,15 @@ def observed_decisions(entries: list[dict]) -> dict[Key, str | None]:
 def rescore(methods: dict[Key, dict], penalty: float, seed: int = 42) -> dict[Key, dict]:
     """Candidato aceptado por método con el λ dado (solo los métodos aceptados).
 
-    Los métodos se recorren en orden de clave y los empates se deshacen con un
-    generador propio (`seed`), así que el resultado es reproducible.
+    Los empates se deshacen como en el bucle: con un generador que depende de `seed` y del
+    método, así que el resultado es reproducible.
     """
-    rng = random.Random(seed)
     accepted = {}
     for key in sorted(methods):
         m = methods[key]
         candidates = [dict(c) for c in m["candidates"].values()]
-        best, s = scoring.select_best(candidates, m["base_cc"], m["base_cyclo"], penalty, rng)
+        best, s = scoring.select_best(candidates, m["base_cc"], m["base_cyclo"], penalty,
+                                    scoring.method_rng(seed, key))
         if best is not None and s > 0:
             # Técnicas empatadas con la elegida (mismo S y misma ciclomática): entre
             # ellas decide el azar, así que cualquiera es una decisión equivalente.
