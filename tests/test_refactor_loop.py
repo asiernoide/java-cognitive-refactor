@@ -23,8 +23,8 @@ import pandas as pd
 import refactor_loop as rl
 from lib import lambda_rescoring, refactor_log
 from tests.support import (FIXTURES, JAR, FakeLLMServer, Reply, TempDirTestCase,
-                           captured_output, commit_subjects, git, init_repo, is_clean, known_bug,
-                           line_of, requires_git, requires_java, rmtree)
+                           captured_output, commit_subjects, git, init_repo, is_clean, line_of,
+                           requires_git, requires_java, rmtree)
 
 REL_FILE = "src/main/java/com/example/Catalog.java"
 PROJECT = "proj"
@@ -669,6 +669,39 @@ class RobustnessTests(HarnessMixin, TempDirTestCase):
                 for e in run.events("candidate"):
                     self.assertEqual("tokens" in e, e["origin"].startswith("stream") and e["valid"])
 
+    def test_truncated_output_is_not_repaired(self):
+        truncated = TRIM_WITH_STREAMS[:TRIM_WITH_STREAMS.rindex("}")]
+        run = self.harness(lambda call: truncated, {"trimAll": [MAP]}).run()
+        self.assertNotEqual(run.status("trimAll"), ACCEPTED)
+        candidate, = run.events("candidate")
+        self.assertIn("no parsea", candidate["reason"])
+
+    def test_a_truncated_batch_is_split_and_the_reason_logged(self):
+        """Repetir el mismo lote se volvería a truncar: se parte (#12)."""
+        run = self.harness(lambda call: stream_version(call.method, "trim"),
+                           {"trimAll": [MAP], "upperAll": [MAP]})
+        answer = run.llm.__call__
+
+        def responder(request):
+            batch = batch_payload(request["messages"][-1]["content"])
+            if len(batch["methods"]) > 1:
+                return Reply(content='{"refactors": [{"id": 0', finish_reason="length")
+            return answer(request)
+        run.server.responder = responder
+        run.run(mode="batch")
+        calls = run.events("llm_call")
+        self.assertEqual([(e["methods"], e["ok"]) for e in calls], [(2, False), (1, True), (1, True)])
+        self.assertIn("finish_reason=length", calls[0]["reason"])
+        self.assertEqual({run.status(m) for m in ("trimAll", "upperAll")}, {ACCEPTED})
+
+    def test_an_endpoint_without_key_only_gives_a_warning(self):
+        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]})
+        with mock.patch.dict("os.environ", {"LLM_API_KEY": ""}):
+            run.run()
+        self.assertEqual(run.status("trimAll"), ACCEPTED)
+        self.assertIn("LLM_API_KEY", run.output.getvalue())
+        self.assertNotIn("authorization", run.server.requests[0]["headers"])
+
     def test_unusable_responses_also_count_their_tokens(self):
         run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]},
                            unusable_batches=True).run(mode="batch")
@@ -840,18 +873,6 @@ class SourceOfTruthTests(HarnessMixin, TempDirTestCase):
         self.assertEqual(run.status("trimAll"), ACCEPTED)
         self.assertEqual(git(run.work_repo, "show", "--name-only", "--format=", "HEAD").split(),
                          [REL_FILE])
-
-
-@requires_java
-@requires_git
-class KnownBugTests(HarnessMixin, TempDirTestCase):
-    """Comportamiento esperado que hoy falla; cada test enlaza su issue."""
-
-    @known_bug(12)
-    def test_truncated_output_is_not_repaired(self):
-        truncated = TRIM_WITH_STREAMS[:TRIM_WITH_STREAMS.rindex("}")]
-        run = self.harness(lambda call: truncated, {"trimAll": [MAP]}).run()
-        self.assertNotEqual(run.status("trimAll"), ACCEPTED)
 
 
 class ScoringTests(unittest.TestCase):
