@@ -130,15 +130,33 @@ class StructuralMetricsTests(unittest.TestCase):
         # else if (b) { if (c) … } equivale a else if (b && c) …
         self.assertMetrics("chainInElseIf", nested_if_chains=1, max_if_nesting=2)
 
-    @known_bug(9)
-    def test_reduce_requires_an_accumulation(self):
-        self.assertMetrics("reduceWithGuard", reduce_candidate_loops=1)
-        self.assertMetrics("notAccumulating", reduce_candidate_loops=0)
+    def assertLoopPattern(self, method, pattern):
+        """El único foreach del método cuenta en `pattern` y en ninguna otra métrica."""
+        expected = dict.fromkeys(("map", "filter_map", "reduce"), 0)
+        if pattern is not None:
+            expected[pattern] = 1
+        self.assertMetrics(method, **{f"{p}_candidate_loops": n for p, n in expected.items()})
 
-    @known_bug(10)
+    def test_reduce_requires_an_accumulation(self):
+        for method in ("reduceWithGuard", "sumAndCount", "onlySum", "derivedValueWithGuard",
+                       "maxWithGuard", "maxWithCall", "accumulatesInField"):
+            with self.subTest(method=method):
+                self.assertLoopPattern(method, "reduce")
+        for method in ("notAccumulating", "indexIsNotTheResult", "accumulatesInsideTheLoop",
+                       "accumulationWithElse"):
+            with self.subTest(method=method):
+                self.assertLoopPattern(method, None)
+
     def test_map_and_filter_require_simple_bodies(self):
-        self.assertMetrics("nestedLoopIsNotMap", map_candidate_loops=0)
-        self.assertMetrics("blockInsideFilterIsNotSimple", filter_map_candidate_loops=0)
+        for method in ("mapLoop", "straySemicolonsDoNotCount"):
+            with self.subTest(method=method):
+                self.assertLoopPattern(method, "map")
+        for method in ("nestedLoopIsNotMap", "blockInsideFilterIsNotSimple", "returnIsNotMap",
+                       "tryIsNotMap", "breakIsNotFilterMap", "emptyBodyIsNotMap"):
+            with self.subTest(method=method):
+                if method == "nestedLoopIsNotMap":   # tiene dos foreach: ninguno es candidato
+                    self.assertMetrics(method, foreach_count=2)
+                self.assertLoopPattern(method, None)
 
 
 @requires_java
