@@ -1,37 +1,27 @@
 """
 Cliente OpenAI-compatible para el LLM (contrato único: POST {base}/chat/completions,
 vale para OpenAI, OpenRouter, Ollama, etc.). Config vía variables de entorno LLM_*
-(LLM_BASE_URL, LLM_API_KEY, LLM_MODEL, LLM_TEMPERATURE, LLM_MAX_TOKENS,
-LLM_TIMEOUT, LLM_STALL_TIMEOUT, LLM_REASONING_EFFORT). Probe: python lib/llm_client.py
+(ver lib/config.py). Probe: python -m lib.llm_client
 """
 
 import json
-import os
 import time
 import uuid
 from email.utils import parsedate_to_datetime
-from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
-from dotenv import load_dotenv
 
-load_dotenv()
+from lib import config
 
-DEFAULT_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_MODEL = "gpt-4o-mini"
-DEFAULT_TEMPERATURE = 0.2
-DEFAULT_MAX_TOKENS = 2048
-DEFAULT_TIMEOUT = 120
 MAX_RETRIES = 2
 
 
-def _load_session_id() -> str:
+def _load_session_id(cfg: config.Config) -> str:
     """ID de sesión estable (header x-opencode-session); OPENCODE_SESSION_ID o UUID persistente."""
-    env = os.getenv("OPENCODE_SESSION_ID")
-    if env:
-        return env
-    f = Path(os.getenv("DATA_DIR", "data")) / "opencode_session.id"
+    if cfg.opencode_session_id:
+        return cfg.opencode_session_id
+    f = cfg.data_dir / "opencode_session.id"
     try:
         f.parent.mkdir(parents=True, exist_ok=True)
         if f.exists():
@@ -44,8 +34,6 @@ def _load_session_id() -> str:
     except OSError:
         return str(uuid.uuid4())
 
-
-SESSION_ID = _load_session_id()
 
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 
@@ -72,30 +60,30 @@ class LLMError(RuntimeError):
 
 
 class LLMClient:
+    """Cliente con la configuración de las variables LLM_*; los argumentos tienen prioridad."""
+
     def __init__(self, base_url=None, api_key=None, model=None, temperature=None,
-                 max_tokens=None, timeout=None, reasoning_effort=None):
-        self.base_url = (base_url or os.getenv("LLM_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
-        self.api_key = api_key if api_key is not None else os.getenv("LLM_API_KEY", "")
-        self.model = model or os.getenv("LLM_MODEL") or DEFAULT_MODEL
-        self.temperature = float(
-            temperature if temperature is not None
-            else os.getenv("LLM_TEMPERATURE", DEFAULT_TEMPERATURE)
-        )
-        self.max_tokens = int(
-            max_tokens if max_tokens is not None
-            else os.getenv("LLM_MAX_TOKENS", DEFAULT_MAX_TOKENS)
-        )
-        self.timeout = int(
-            timeout if timeout is not None
-            else os.getenv("LLM_TIMEOUT", DEFAULT_TIMEOUT)
-        )
+                 max_tokens=None, timeout=None, reasoning_effort=None, cfg=None):
+        self._cfg = cfg = cfg or config.load()
+        self._session_id = None
+        self.base_url = (base_url or cfg.llm_base_url).rstrip("/")
+        self.api_key = cfg.llm_api_key if api_key is None else api_key
+        self.model = model or cfg.llm_model
+        self.temperature = cfg.llm_temperature if temperature is None else temperature
+        self.max_tokens = cfg.llm_max_tokens if max_tokens is None else max_tokens
+        self.timeout = cfg.llm_timeout if timeout is None else timeout
         # Si se pide el uso de tokens en las respuestas en streaming; se desactiva con
         # los proveedores que no aceptan stream_options.
         self.stream_usage = True
-        self.reasoning_effort = (
-            reasoning_effort if reasoning_effort is not None
-            else os.getenv("LLM_REASONING_EFFORT") or None
-        )
+        self.reasoning_effort = (cfg.llm_reasoning_effort if reasoning_effort is None
+                                 else reasoning_effort) or None
+
+    @property
+    def session_id(self) -> str:
+        """Se crea al hacer la primera petición, no al importar el módulo."""
+        if self._session_id is None:
+            self._session_id = _load_session_id(self._cfg)
+        return self._session_id
 
     @property
     def missing_required_key(self) -> bool:
@@ -126,7 +114,7 @@ class LLMClient:
         headers = {
             "Content-Type": "application/json",
             "User-Agent": "opencode-tfm-refactor/0.1",
-            "x-opencode-session": SESSION_ID,  # requerido por OpenCode Go (estable)
+            "x-opencode-session": self.session_id,  # requerido por OpenCode Go (estable)
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -168,8 +156,7 @@ class LLMClient:
         # En streaming, el timeout del socket es (conexión, espera entre datos):
         # un stream que deja de enviar datos falla rápido, mientras que el deadline
         # TOTAL (que sí permite generaciones muy largas) lo vigila _consume_sse.
-        stall_timeout = int(os.getenv("LLM_STALL_TIMEOUT", "120"))
-        req_timeout = (15, stall_timeout) if stream else total_timeout
+        req_timeout = (15, self._cfg.llm_stall_timeout) if stream else total_timeout
         for attempt in range(MAX_RETRIES + 1):
             delay = 2 ** attempt
             try:

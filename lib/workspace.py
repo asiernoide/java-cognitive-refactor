@@ -18,11 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-from dotenv import load_dotenv
-
-load_dotenv()
-
-WORK_DIR = os.getenv("WORK_DIR", "out")
+from lib import config
 
 
 # Autor de los commits del bucle, fijado por comando para no depender de la
@@ -140,14 +136,14 @@ def _recreate_copy(proj: Path, dst: Path) -> None:
     _rmtree(old)
 
 
-def ensure_workspace(projects_dir: str, work_dir: str | None = None,
+def ensure_workspace(projects_dir: str | Path, work_dir: str | Path,
                      only: list[str] | set[str] | None = None,
                      fresh: bool = False) -> list[tuple[str, Path]]:
     """Clona (o reutiliza) cada proyecto en work_dir. `only` limita a unos proyectos y
     `fresh` vuelve a crear las copias desde el proyecto original, sin los refactors de
     ejecuciones anteriores. Devuelve [(nombre, ruta), ...]."""
     projects_dir = Path(projects_dir)
-    work_dir = Path(work_dir or WORK_DIR)
+    work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
 
     if not projects_dir.is_dir():
@@ -212,7 +208,8 @@ def clean_leftovers(work_dir: str | Path) -> list[str]:
 
 
 if __name__ == "__main__":
-    pairs = ensure_workspace(os.getenv("PROJECTS_DIR", "projects"))
-    print(f"\nWorkspace listo ({len(pairs)} proyectos) en {WORK_DIR}:")
+    cfg = config.load()
+    pairs = ensure_workspace(cfg.projects_dir, cfg.work_dir)
+    print(f"\nWorkspace listo ({len(pairs)} proyectos) en {cfg.work_dir}:")
     for name, path in pairs:
         print(f"  {name}: {path}")

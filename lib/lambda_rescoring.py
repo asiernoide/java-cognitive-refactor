@@ -31,11 +31,9 @@ from pathlib import Path
 
 import pandas as pd
 
-from lib import refactor_log, scoring
+from lib import config, refactor_log, scoring
 from lib.refactor_log import CANDIDATE, method_key
 
-ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DATASET = ROOT / "analysis" / "output" / "aggregated_method_data_metrics_labels.csv"
 DEFAULT_LAMBDAS = (0.0, 0.5, 1.0, 2.0)
 
 Key = tuple[str, str, int]
@@ -256,8 +254,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Re-puntúa con varios λ los candidatos de un log, sobre bases fijas")
     parser.add_argument("--log", type=Path, required=True, help="Log con los candidatos")
-    parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET,
-                        help="Dataset clasificado (def: analysis/output/...metrics_labels.csv)")
+    parser.add_argument("--dataset", type=Path, default=config.load().classified_dataset,
+                        help="Dataset clasificado (def: el de CLASSIFIED_DATASET)")
     parser.add_argument("--lambdas", type=_parse_lambdas, default=list(DEFAULT_LAMBDAS),
                         help="Valores de λ separados por comas (def: 0,0.5,1,2)")
     parser.add_argument("--observed", nargs="*", default=[],

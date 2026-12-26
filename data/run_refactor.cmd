@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-cd /d D:\Universidad\Master\TFM\java-cognitive-refactor
+cd /d "%~dp0.."
 echo ============================================================
 echo  Bucle de refactorizacion con LLM (ejecucion completa)
 echo  Salida en vivo. Cierra la ventana para detenerla (se reanuda

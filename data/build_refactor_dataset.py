@@ -17,10 +17,9 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from lib import config  # noqa: E402
 from lib.refactor_log import is_dry_run  # noqa: E402
 from refactor_loop import TARGETS  # reutiliza las columnas de técnicas
-
-DATA_DIR = ROOT / "data"
 
 
 def load_chosen_technique(log_path: Path) -> dict:
@@ -68,11 +67,12 @@ def build_project_csv(csv_path: Path, project: str, chosen: dict) -> pd.DataFram
 
 
 def main() -> None:
+    data_dir = config.load().data_dir
     parser = argparse.ArgumentParser(
         description="Dataset de entrenamiento a partir del log de refactorización")
-    parser.add_argument("--log", default=str(DATA_DIR / "refactor_log_lambda_05.jsonl"),
+    parser.add_argument("--log", default=str(data_dir / "refactor_log_lambda_05.jsonl"),
                         help="Log del bucle de refactorización")
-    parser.add_argument("--out", default=str(DATA_DIR / "refactor_training_dataset.csv"),
+    parser.add_argument("--out", default=str(data_dir / "refactor_training_dataset.csv"),
                         help="CSV de salida")
     args = parser.parse_args()
 
@@ -81,7 +81,7 @@ def main() -> None:
     print(f"  {len(status)} métodos refactorizados (con técnica) en el log")
 
     frames = []
-    for csv_path in sorted(DATA_DIR.glob("final_methods_dataset_*.csv")):
+    for csv_path in sorted(data_dir.glob("final_methods_dataset_*.csv")):
         project = csv_path.name.removeprefix("final_methods_dataset_").removesuffix(".csv")
         df = build_project_csv(csv_path, project, status)
         frames.append(df)
