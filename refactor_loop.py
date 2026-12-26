@@ -25,6 +25,7 @@ Uso:
 """
 
 import argparse
+import io
 import json
 import random
 import re
@@ -260,20 +261,28 @@ def load_done_keys(resume_path: Path | None = None) -> set[tuple[str, str, int]]
 # Utilidades de fichero / código
 # ---------------------------------------------------------------------------
 
-def read_lines(path: Path):
-    with open(path, encoding="utf-8", errors="replace") as f:
-        return f.read().splitlines(keepends=True)
+def read_lines(path: Path) -> tuple[list[str], str]:
+    """Líneas del fichero, cada una con su salto original, y su codificación.
+
+    Solo cuentan como salto \\n, \\r\\n y \\r, igual que para JavaParser: con otros
+    separadores (p. ej. un salto de página) los números de línea no coincidirían.
+    """
+    raw = path.read_bytes()
+    try:
+        text, encoding = raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        text, encoding = raw.decode("latin-1"), "latin-1"
+    return list(io.StringIO(text, newline="")), encoding
 
 
-def write_lines(path: Path, lines):
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write("".join(lines))
+def write_lines(path: Path, lines: list[str], encoding: str) -> None:
+    """Escribe las líneas tal cual. Un carácter que no existe en la codificación del fichero
+    se escribe como escape Unicode de Java."""
+    path.write_bytes("".join(lines).encode(encoding, "backslashreplace"))
 
 
-def file_eol(path: Path) -> str:
-    with open(path, "rb") as f:
-        head = f.read(4096)
-    return "\r\n" if b"\r\n" in head else "\n"
+def line_ending(line: str) -> str:
+    return line[len(line.rstrip("\r\n")):] or "\n"
 
 
 def clean_code(content: str) -> str:
@@ -312,10 +321,10 @@ def apply_candidate(full_path: Path, base: dict, main_code: str, new_methods: li
     """Reemplaza el método original por main_code e inserta new_methods (si hay)
     justo después del método, dentro de la clase. Devuelve True si se aplicó."""
     start, end = base["method_start_line"], base["method_end_line"]
-    lines = read_lines(full_path)
+    lines, encoding = read_lines(full_path)
     if start < 1 or end > len(lines):
         return False
-    eol = file_eol(full_path)
+    eol = line_ending(lines[start - 1])
     base_indent = re.match(r"^[ \t]*", lines[start - 1]).group(0)
     block = reindent(main_code, base_indent)
 
@@ -326,7 +335,7 @@ def apply_candidate(full_path: Path, base: dict, main_code: str, new_methods: li
         replacement.extend(l + eol for l in nm_block)
 
     lines[start - 1:end] = replacement
-    write_lines(full_path, lines)
+    write_lines(full_path, lines, encoding)
     return True
 
 
@@ -335,9 +344,9 @@ def apply_candidate(full_path: Path, base: dict, main_code: str, new_methods: li
 # ---------------------------------------------------------------------------
 
 def extract_source(full_path: Path, base: dict) -> str:
-    lines = read_lines(full_path)
+    lines, _encoding = read_lines(full_path)
     start, end = base["method_start_line"], base["method_end_line"]
-    return "".join(lines[start - 1:end])
+    return "".join(line.rstrip("\r\n") + "\n" for line in lines[start - 1:end])
 
 
 def looks_like_java_method(code: str) -> bool:
