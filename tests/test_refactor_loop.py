@@ -590,6 +590,19 @@ class RobustnessTests(HarnessMixin, TempDirTestCase):
         self.assertEqual(run.status("countNonEmpty"), ACCEPTED)
         self.assertEqual(len(run.refactor_commits()), 2)
 
+    def test_the_limit_only_counts_pending_methods_with_a_technique(self):
+        for mode in ("stream", "batch"):
+            with self.subTest(mode=mode):
+                run = self.harness(lambda call: stream_version(call.method, "trim"),
+                                   {"untouched": [], "trimAll": [MAP], "upperAll": [MAP],
+                                    "lowerAll": [MAP]})
+                requested = []
+                for _ in range(3):
+                    run.run("--limit", "1", mode=mode)
+                    requested.append(run.llm.methods_requested())
+                self.assertEqual(requested, [{"trimAll"}, {"upperAll"}, {"lowerAll"}])
+                self.assertEqual(run.status("untouched"), "no_technique")
+
     def test_batch_retries_send_the_error_back_to_the_llm(self):
         def rewrite(call):
             return None if call.attempt == 0 else TRIM_WITH_STREAMS

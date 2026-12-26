@@ -1083,7 +1083,9 @@ def process_batch(client, work_path: Path, entries: list[dict], dry_run: bool,
 def parse_args():
     parser = argparse.ArgumentParser(description="Bucle de refactorización con LLM")
     parser.add_argument("--project", help="Proyecto concreto (carpeta en projects/)")
-    parser.add_argument("--limit", type=int, help="Máximo de métodos a procesar")
+    parser.add_argument("--limit", type=int,
+                        help="Máximo de métodos con técnica a procesar en esta ejecución (no "
+                        "cuentan los ya resueltos ni los que no tienen técnica)")
     parser.add_argument("--dry-run", action="store_true",
                         help="No deja cambios ni commits en las copias; lo que registra en el "
                         "log no cuenta al reanudar ni en los resultados")
@@ -1134,23 +1136,22 @@ def _pending_rows(project: str, df, done_keys: set, limit_left: int | None,
                   progress: "Progress") -> tuple[list, int]:
     """Separa las filas ya procesadas (reanudación) de las pendientes.
 
-    `limit_left` es el cupo restante de --limit (None = sin límite). Devuelve
-    (pendientes, filas consumidas), contando también las reanudadas.
+    `limit_left` es el cupo restante de --limit (None = sin límite) y solo lo gastan los
+    métodos pendientes con alguna técnica, que son los que llaman al LLM. Devuelve
+    (pendientes, cupo gastado).
     """
     pending = []
-    consumed = 0
+    used = 0
     for _, row in df.iterrows():
-        if limit_left is not None and limit_left <= 0:
+        if limit_left is not None and used >= limit_left:
             break
         key = (project, str(row["file"]), int(row["method_start_line"]))
         if key in done_keys:
             progress.update("reanudado", labeled=False, resumed=True)
-        else:
-            pending.append((key, row))
-        consumed += 1
-        if limit_left is not None:
-            limit_left -= 1
-    return pending, consumed
+            continue
+        pending.append((key, row))
+        used += bool(techniques_for(row))
+    return pending, used
 
 
 def _run_batch_chunk(project: str, work_path: Path, chunk: list[dict], client,
@@ -1312,8 +1313,8 @@ def main():
         print(f"\n=== {project} ({len(df)} métodos) ===")
 
         remaining = args.limit - total_processed if args.limit else None
-        pending, consumed = _pending_rows(project, df, done_keys, remaining, progress)
-        total_processed += consumed
+        pending, used = _pending_rows(project, df, done_keys, remaining, progress)
+        total_processed += used
 
         if REFACTOR_MODE == "batch":
             _process_pending_batch(project, work_path, pending, client, args.dry_run,
