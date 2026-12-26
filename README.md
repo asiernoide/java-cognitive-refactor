@@ -28,20 +28,19 @@ La métrica `cognitive_complexity` se calcula **100 % local** (sin SonarQube), r
   ```bash
   pip install -r requirements.txt
   ```
-- **Java 17+** para ejecutar `ast-analyzer/ast-analyzer.jar`.
+- **JDK 17+ y Maven 3.x** para compilar el analizador (para ejecutarlo basta un JRE 17+).
 - **git** (copias de trabajo y trazabilidad de cambios).
 - Un **LLM** accesible mediante API compatible con OpenAI (`/chat/completions`): OpenAI, OpenRouter, Ollama, etc.
 
 ## Compilación del analizador
 
-El JAR `ast-analyzer/ast-analyzer.jar` no se versiona; se genera con Maven:
+El JAR no se versiona. Se genera con Maven, desde la raíz del repositorio (el comando es el mismo en Windows, Linux y macOS):
 
 ```bash
-cd ast-analyzer/
-mvn package
-copy target\ast-analyzer.jar ast-analyzer.jar
-cd ..
+mvn -f ast-analyzer/pom.xml package
 ```
+
+Queda en `ast-analyzer/ast-analyzer.jar`. Hay que repetirlo cada vez que cambie el código de `ast-analyzer/`.
 
 ## Configuración
 
@@ -252,7 +251,7 @@ java -jar ast-analyzer/ast-analyzer.jar scan <raiz_proyecto> [umbral]
 java -jar ast-analyzer/ast-analyzer.jar <archivo.java> <linea>
 
 # Por signatura: nombre + tipos de parámetros
-java -jar ast-analyzer/ast-analyzer.jar <archivo.java> "nombreMetodo(int, java.lang.String)"
+java -jar ast-analyzer/ast-analyzer.jar <archivo.java> "nombreMetodo(int, String)"
 
 # Por signatura con clase contenedora (varias clases en el archivo)
 java -jar ast-analyzer/ast-analyzer.jar <archivo.java> "MiClase.nombreMetodo(int)"
@@ -260,6 +259,8 @@ java -jar ast-analyzer/ast-analyzer.jar <archivo.java> "MiClase.nombreMetodo(int
 # Todos los métodos de un archivo (así se mide lo que añade un candidato)
 java -jar ast-analyzer/ast-analyzer.jar <archivo.java> --all
 ```
+
+En las signaturas, los tipos se escriben **como en el código fuente**: el analizador compara el texto, sin resolver los `import`. Si el método declara `String`, `java.lang.String` no lo encuentra, y al revés. Los espacios dan igual.
 
 Las raíces de fuentes se autodetectan por módulo: cada directorio con `pom.xml`, `build.gradle` o `build.xml` aporta su `src/main/java` (o `src` en layouts Ant); se excluyen tests y directorios de build.
 
@@ -329,11 +330,13 @@ java-cognitive-refactor/
 │                            # candidates.py · refactor_log.py · scoring.py · lambda_rescoring.py
 ├── ast-analyzer/            # Analizador Java (Maven + JavaParser) → .jar
 ├── data/                    # Scripts de agregación/dataset y salidas (CSV, logs)
-├── analysis/                # Comparativa ML y gráficas de resultados
+├── analysis/                # (no versionado) dataset clasificado (output/) y análisis locales
+├── Graficas/                # Figuras de la memoria (PDF y PNG)
 ├── tests/                   # Tests (unittest) + fixtures Java; CI en .github/workflows/
 ├── docs/                    # ast-metrics.md · labeler-script.md · log-schema.md · lambda-rescoring.md · images/
 ├── projects/                # (no versionado) proyectos Java a analizar
 ├── out/                     # (no versionado) copias de trabajo del refactor
+├── CHANGELOG.md             # Versiones del sistema y qué cambia entre ellas
 ├── requirements.txt
 ├── .env.example             # Plantilla de configuración
 └── README.md
@@ -341,6 +344,7 @@ java-cognitive-refactor/
 
 ## Documentación
 
+- [CHANGELOG.md](CHANGELOG.md) — versiones del sistema y qué cambia entre ellas.
 - [docs/ast-metrics.md](docs/ast-metrics.md) — métricas estructurales que extrae el analizador por método.
 - [docs/labeler-script.md](docs/labeler-script.md) — reglas de activación y priorización del clasificador.
 - [docs/log-schema.md](docs/log-schema.md) — eventos del log del bucle, cómo contarlos y diferencias con los logs v1.
