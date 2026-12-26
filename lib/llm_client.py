@@ -49,7 +49,14 @@ _RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
 class LLMError(RuntimeError):
-    """Error de la llamada al LLM (HTTP, conexión o formato)."""
+    """Error de la llamada al LLM (HTTP, conexión o formato).
+
+    `usage` son los tokens consumidos si el proveedor llegó a responder.
+    """
+
+    def __init__(self, message, usage=None):
+        super().__init__(message)
+        self.usage = usage
 
 
 class LLMClient:
@@ -70,6 +77,9 @@ class LLMClient:
             timeout if timeout is not None
             else os.getenv("LLM_TIMEOUT", DEFAULT_TIMEOUT)
         )
+        # Si se pide el uso de tokens en las respuestas en streaming; se desactiva con
+        # los proveedores que no aceptan stream_options.
+        self.stream_usage = True
         self.reasoning_effort = (
             reasoning_effort if reasoning_effort is not None
             else os.getenv("LLM_REASONING_EFFORT") or None
@@ -93,6 +103,8 @@ class LLMClient:
             payload["response_format"] = {"type": "json_object"}
         if stream:
             payload["stream"] = True
+            if self.stream_usage:
+                payload["stream_options"] = {"include_usage": True}
 
         headers = {
             "Content-Type": "application/json",
@@ -102,8 +114,17 @@ class LLMClient:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        return self._post(url, headers, payload,
-                          timeout=timeout or self.timeout, stream=stream)
+        timeout = timeout or self.timeout
+        try:
+            return self._post(url, headers, payload, timeout=timeout, stream=stream)
+        except LLMError as e:
+            # Hay proveedores que rechazan stream_options: se repite sin él
+            if "stream_options" not in payload or not str(e).startswith(("HTTP 400", "HTTP 422")):
+                raise
+        del payload["stream_options"]
+        result = self._post(url, headers, payload, timeout=timeout, stream=stream)
+        self.stream_usage = False
+        return result
 
     def chat_json(self, messages, temperature=None, max_tokens=None, timeout=None,
                   stream=False):
@@ -119,7 +140,11 @@ class LLMClient:
             content, usage = self.chat(messages, json_mode=False,
                                        temperature=temperature, max_tokens=max_tokens,
                                        timeout=timeout, stream=stream)
-        return extract_json_object(content), usage
+        try:
+            return extract_json_object(content), usage
+        except LLMError as e:
+            e.usage = usage  # la respuesta no sirve, pero sus tokens se han gastado
+            raise
 
     def _post(self, url, headers, payload, timeout=None, stream=False):
         total_timeout = timeout or self.timeout

@@ -143,7 +143,7 @@ class FakeRefactorLLM:
         for m in batch["methods"]:
             for technique in m["techniques"]:
                 call = self._record("batch", method_name(m["signature"]), technique,
-                                    m.get("error") or None)
+                                    m.get("errors", {}).get(technique))
                 out = self.rewrite(call)
                 if out is HTTP_500:
                     return Reply(status=500)
@@ -610,6 +610,72 @@ class RobustnessTests(HarnessMixin, TempDirTestCase):
                 self.assertEqual([e["status"] for e in missing], ["not_found"])
                 self.assertIsNot(missing[0].get("valid"), True)
 
+    def test_each_recommended_technique_is_retried(self):
+        """La técnica que falla se reintenta aunque la otra del método haya ido bien (#13)."""
+        def rewrite(call):
+            if call.technique == FILTER_MAP and call.attempt == 0:
+                return None
+            return TRIM_WITH_STREAMS
+
+        run = self.harness(rewrite, {"trimAll": [MAP, FILTER_MAP]}).run(mode="batch")
+        self.assertEqual([(c.technique, bool(c.error)) for c in run.llm.calls],
+                         [(MAP, False), (FILTER_MAP, False), (FILTER_MAP, True)])
+        candidates = [(e["technique"], e["origin"], e["valid"]) for e in run.events("candidate")]
+        self.assertCountEqual(candidates, [(MAP, "batch", True), (FILTER_MAP, "batch", False),
+                                           (FILTER_MAP, "batch_retry", True)])
+        self.assertEqual(run.status("trimAll"), ACCEPTED)
+
+    def test_the_individual_fallback_only_repeats_the_failed_technique(self):
+        def rewrite(call):
+            if call.technique == FILTER_MAP and call.kind == "batch":
+                return "public List<String> trimAll(List<String> input) { return input"
+            return TRIM_WITH_STREAMS
+
+        run = self.harness(rewrite, {"trimAll": [MAP, FILTER_MAP], "upperAll": []})
+        run.run(mode="batch")
+        self.assertEqual(sum(c.technique == MAP for c in run.llm.calls), 1)
+        self.assertEqual([c.kind for c in run.llm.calls if c.technique != MAP],
+                         ["batch", "batch", "batch", "single"])
+        valid = [(e["technique"], e["origin"]) for e in run.events("candidate") if e["valid"]]
+        self.assertCountEqual(valid, [(MAP, "batch"), (FILTER_MAP, "stream_fallback")])
+        self.assertEqual(len(run.events("decision")), 2)   # una por método
+
+    def test_a_technique_that_never_works_does_not_block_the_method(self):
+        def rewrite(call):
+            return TRIM_WITH_STREAMS if call.technique == MAP else "nada"
+
+        run = self.harness(rewrite, {"trimAll": [MAP, FILTER_MAP]}).run(mode="batch")
+        self.assertEqual(run.status("trimAll"), ACCEPTED)
+
+    def test_logged_tokens_match_what_the_provider_reports(self):
+        """Todas las llamadas (lote, reintentos, individuales) suman, y solo una vez (#14)."""
+        def rewrite(call):
+            if call.method == "upperAll":
+                return None if call.kind == "batch" else stream_version("upperAll", "toUpperCase")
+            return stream_version(call.method, "trim")
+
+        for mode in ("stream", "batch"):
+            with self.subTest(mode=mode):
+                run = self.harness(rewrite, {"trimAll": [MAP], "upperAll": [MAP], "lowerAll": [MAP]})
+                run.run(mode=mode)
+                calls = run.events("llm_call")
+                self.assertEqual(len(calls), len(run.server.requests))
+                self.assertEqual({(e["prompt_tokens"], e["completion_tokens"], e["tokens"])
+                                  for e in calls}, {(10, 5, 15)})
+                summary = refactor_log.summarize(run.entries())
+                self.assertEqual(summary["llm_tokens"], 15 * len(run.server.requests))
+                self.assertEqual(summary["llm_prompt_tokens"], 10 * len(run.server.requests))
+                # en un lote los tokens no se pueden atribuir a un candidato
+                for e in run.events("candidate"):
+                    self.assertEqual("tokens" in e, e["origin"].startswith("stream") and e["valid"])
+
+    def test_unusable_responses_also_count_their_tokens(self):
+        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]},
+                           unusable_batches=True).run(mode="batch")
+        failed = [e for e in run.events("llm_call") if not e["ok"]]
+        self.assertTrue(failed)
+        self.assertEqual({e["tokens"] for e in failed}, {15})
+
     def test_batch_retries_are_logged_as_llm_calls(self):
         def rewrite(call):
             return None if call.attempt == 0 else TRIM_WITH_STREAMS
@@ -786,17 +852,6 @@ class KnownBugTests(HarnessMixin, TempDirTestCase):
         truncated = TRIM_WITH_STREAMS[:TRIM_WITH_STREAMS.rindex("}")]
         run = self.harness(lambda call: truncated, {"trimAll": [MAP]}).run()
         self.assertNotEqual(run.status("trimAll"), ACCEPTED)
-
-    @known_bug(13)
-    def test_each_recommended_technique_is_retried(self):
-        def rewrite(call):
-            if call.technique == FILTER_MAP and call.attempt == 0:
-                return None
-            return TRIM_WITH_STREAMS
-
-        run = self.harness(rewrite, {"trimAll": [MAP, FILTER_MAP]}).run(mode="batch")
-        valid = {e["technique"] for e in run.method_entries("trimAll") if e.get("valid") is True}
-        self.assertEqual(valid, {MAP, FILTER_MAP})
 
 
 class ScoringTests(unittest.TestCase):

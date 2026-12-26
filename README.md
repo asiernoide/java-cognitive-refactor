@@ -109,13 +109,14 @@ Lee el dataset clasificado (`analysis/output/aggregated_method_data_metrics_labe
 - **Restos de una ejecución interrumpida:** al arrancar se deshacen los cambios sin commitear de las copias y se borran sus ficheros no rastreados (los ignorados por git, como `target/`, se conservan). No guardes ahí nada propio sin commitear.
 - **`--dry-run`:** llama al LLM y mide los candidatos, pero no deja cambios ni commits. Sus entradas del log llevan `dry_run: true` y no cuentan al reanudar, en los resúmenes ni en el dataset de entrenamiento. Con `--fresh` no borra nada.
 
-- **Modo batch:** `REFACTOR_MODE=batch` agrupa varios métodos en una sola llamada LLM (JSON); el lote se trocea por `REFACTOR_BATCH_MAX_METHODS` y `REFACTOR_BATCH_OUTPUT_BUDGET` para no truncar la respuesta. Los que fallan (no parsean, JSON inválido, ausentes) se reintentan en rondas dirigidas (`REFACTOR_BATCH_RETRIES`) reenviando el error exacto al modelo. Si aun así fallan, se reintentan individualmente en modo stream (`REFACTOR_STREAM_FALLBACK`); los que sigan fallando se registran como `llm_error` y **se reintentan al reanudar** (junto con `not_found`, `no_valid_candidate` y `apply_failed`).
+- **Modo batch:** `REFACTOR_MODE=batch` agrupa varios métodos en una sola llamada LLM (JSON); el lote se trocea por `REFACTOR_BATCH_MAX_METHODS` y `REFACTOR_BATCH_OUTPUT_BUDGET` para no truncar la respuesta. Cada pareja método–técnica que falla (no parsea, JSON inválido, ausente) se reintenta en rondas dirigidas (`REFACTOR_BATCH_RETRIES`) reenviando el error exacto al modelo, aunque la otra técnica del método haya funcionado. Si aun así falla, se reintenta individualmente en modo stream (`REFACTOR_STREAM_FALLBACK`). Los métodos que acaban sin ningún candidato se registran como `llm_error` y **se reintentan al reanudar** (junto con `not_found`, `no_valid_candidate` y `apply_failed`).
 - **Ejecución paralela:** `run_parallel.py` reparte los proyectos entre N workers y fusiona después los logs parciales. Cada worker tiene su propio log, pero **todos comparten el directorio de copias** (`WORK_DIR`, o `WORK_DIR/<run-id>` con `--run-id`): no se pisan porque cada proyecto lo procesa un solo worker. Las opciones de aislamiento son las mismas que en `refactor_loop.py`:
 
 ```bash
 python run_parallel.py -n 4 [--run-id <nombre>] [--fresh] [--dry-run --limit N] [--resume F]
 ```
 
+- **Coste:** cada petición al LLM deja en el log sus tokens de entrada y de salida. `python -m lib.refactor_log <log>` da los totales (detalles en [docs/log-schema.md](docs/log-schema.md#llm_call-una-petición-al-llm)).
 - **Panel de progreso:** con `SHOW_TERMINAL=1` (tanto en `refactor_loop.py` como en `run_parallel.py`) se abre una consola aparte con el progreso en vivo —líneas de log, refactors conservados por worker y últimas líneas—; se cierra sola al terminar el proceso.
 
 ### 5. Dataset de entrenamiento desde el log

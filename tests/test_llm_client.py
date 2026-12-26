@@ -63,6 +63,20 @@ class LLMClientTests(unittest.TestCase):
         self.assertEqual(usage["total_tokens"], 15)
         self.assertTrue(server.requests[0]["json"]["stream"])
 
+    def test_streaming_asks_for_the_token_usage_if_the_provider_allows_it(self):
+        server = self.serve(lambda req: "ok")
+        self.client(server).chat(MESSAGES, stream=True)
+        self.assertEqual(server.requests[0]["json"]["stream_options"], {"include_usage": True})
+
+        def without_options(req):
+            return Reply(status=400) if "stream_options" in req else "ok"
+        server = self.serve(without_options)
+        client = self.client(server)
+        for _ in range(2):   # se aprende a la primera
+            self.assertEqual(client.chat(MESSAGES, stream=True)[0], "ok")
+        self.assertEqual(["stream_options" in r["json"] for r in server.requests],
+                         [True, False, False])
+
     # --- Errores y reintentos ------------------------------------------------
 
     def test_transient_errors_are_retried(self):
@@ -118,8 +132,9 @@ class LLMClientTests(unittest.TestCase):
         for content in ("no hay json", '{"sin": "cerrar"'):
             with self.subTest(content=content):
                 server = self.serve(lambda req: content)
-                with self.assertRaises(llm.LLMError):
+                with self.assertRaises(llm.LLMError) as error:
                     self.client(server).chat_json(MESSAGES)
+                self.assertEqual(error.exception.usage["total_tokens"], 15)
 
     # --- Fallos conocidos ----------------------------------------------------
 
