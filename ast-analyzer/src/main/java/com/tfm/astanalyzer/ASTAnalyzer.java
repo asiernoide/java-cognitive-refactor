@@ -11,6 +11,8 @@ import com.github.javaparser.ast.body.EnumConstantDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.TypeDeclaration;
 import com.github.javaparser.ast.stmt.BlockStmt;
+import com.github.javaparser.ast.stmt.LocalClassDeclarationStmt;
+import com.github.javaparser.ast.stmt.LocalRecordDeclarationStmt;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
 import com.github.javaparser.ast.body.Parameter;
 import com.google.gson.Gson;
@@ -560,7 +562,7 @@ public class ASTAnalyzer {
         return Optional.empty();
     }
 
-        // -------------------------------------------------------------------------
+    // -------------------------------------------------------------------------
     // ANÁLISIS DEL MÉTODO
     // -------------------------------------------------------------------------
 
@@ -576,7 +578,6 @@ public class ASTAnalyzer {
         m.loc               = endLine - startLine + 1;
         m.method_signature  = signature(method);
         m.enclosing_class   = enclosingClassPath(method);
-
         m.parameter_count   = method.getParameters().size();
         m.cognitive_complexity = CognitiveComplexityVisitor.computeComplexity(method);
         new MetricsVisitor(m).visit(method);
