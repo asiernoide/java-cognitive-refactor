@@ -41,9 +41,7 @@ jobs:
           cache: maven
 
       - name: Compilar el analizador
-        run: |
-          mvn -B -q -f ast-analyzer/pom.xml package
-          cp ast-analyzer/target/ast-analyzer.jar ast-analyzer/ast-analyzer.jar
+        run: mvn -B -q -f ast-analyzer/pom.xml package
 
       - name: Python ${{ matrix.python }}
         uses: actions/setup-python@v5
