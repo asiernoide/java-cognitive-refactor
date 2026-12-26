@@ -8,10 +8,9 @@ from unittest import mock
 import pandas as pd
 
 import metrics_classifier as mc
+from lib.techniques import TARGETS
 from tests.support import TempDirTestCase, captured_output
 
-TARGETS = ["refactor_extract_method", "refactor_collapse_ifs_with_and", "refactor_lambda_map",
-           "refactor_lambda_filter_map", "refactor_lambda_reduce"]
 EXTRACT = "refactor_extract_method"
 
 # Técnica de patrón directo -> métrica que la activa cuando es > 0.
@@ -156,10 +155,10 @@ class ClassifierScriptTests(TempDirTestCase):
         data, out = self.tmp / "data", self.tmp / "out"
         data.mkdir()
         frame.to_csv(data / "aggregated_method_data.csv", index=False)
-        with mock.patch.object(mc, "DATA_DIR", data), mock.patch.object(mc, "OUTPUT_DIR", out), \
-                captured_output():
+        env = {"DATA_DIR": str(data), "CLASSIFIED_DATASET": str(out / "classified.csv")}
+        with mock.patch.dict("os.environ", env), captured_output() as self.output:
             mc.main()
-        return pd.read_csv(out / "aggregated_method_data_metrics_labels.csv")
+        return pd.read_csv(out / "classified.csv")
 
     def test_adds_the_recommendations_and_keeps_every_method(self):
         frame = pd.DataFrame([dict(metrics(map_candidate_loops=1), project="p", file="A.java"),
@@ -175,6 +174,8 @@ class ClassifierScriptTests(TempDirTestCase):
                                    **{t: 1 for t in TARGETS})])
         result = self.run_script(frame)
         self.assertEqual(int(result.loc[0, TARGETS].sum()), 0)
+        # y se compara con ellas: cinco etiquetas de referencia y ninguna recomendada
+        self.assertRegex(self.output.getvalue(), r"micro +5 +0 +0\.0% +0\.0% +0\.0%")
 
 
 if __name__ == "__main__":

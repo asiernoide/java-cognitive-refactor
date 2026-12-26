@@ -124,6 +124,11 @@ def analyze(java_file: Path, anchor) -> dict:
 
 def scan(project: Path, threshold: int = -1) -> list[dict]:
     """Métodos de un proyecto con CC > umbral (umbral -1 = todos), en una sola JVM."""
+    return scan_report(project, threshold)["methods"]
+
+
+def scan_report(project: Path, threshold: int = -1) -> dict:
+    """Salida completa del modo scan: methods, files y errors."""
     result = run_jar("scan", project, threshold)
     if result.returncode != 0:
         raise AssertionError(f"scan falló ({result.returncode}): {result.stderr}")
@@ -169,6 +174,8 @@ class Reply:
                                                  "total_tokens": 15})
     chunks: int = 1                      # en cuántos trozos SSE se envía el contenido
     chunk_delay: float = 0.0             # segundos entre trozos SSE
+    sse: str | None = None               # cuerpo SSE literal (streams con errores o cortados)
+    headers: dict = field(default_factory=dict)  # cabeceras añadidas o cambiadas
 
 
 class FakeLLMServer:
@@ -220,7 +227,9 @@ class FakeLLMServer:
                     reply = Reply(content=reply)
                 if reply.status != 200 or reply.raw_body is not None:
                     self._send(reply.status, reply.raw_body or json.dumps(
-                        {"error": {"message": f"HTTP {reply.status}"}}))
+                        {"error": {"message": f"HTTP {reply.status}"}}), headers=reply.headers)
+                elif reply.sse is not None:
+                    self._send(200, reply.sse, "text/event-stream", reply.headers)
                 elif body.get("stream"):
                     self._stream(reply)
                 else:
@@ -229,11 +238,12 @@ class FakeLLMServer:
                                      "finish_reason": reply.finish_reason}],
                         "usage": reply.usage}))
 
-            def _send(self, status, text):
+            def _send(self, status, text, content_type="application/json", headers=()):
                 data = text.encode("utf-8")
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
+                for name, value in {"Content-Type": content_type,
+                                    "Content-Length": str(len(data)), **dict(headers)}.items():
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -244,12 +254,14 @@ class FakeLLMServer:
                 size = max(1, -(-len(reply.content) // reply.chunks))
                 parts = [reply.content[i:i + size] for i in range(0, len(reply.content), size)] or [""]
                 pause = threading.Event()
-                for part in parts:
-                    self._event({"choices": [{"delta": {"content": part}, "finish_reason": None}]})
-                    pause.wait(reply.chunk_delay)
-                self._event({"choices": [{"delta": {}, "finish_reason": reply.finish_reason}],
-                             "usage": reply.usage})
-                self.wfile.write(b"data: [DONE]\n\n")
+                with contextlib.suppress(ConnectionError):  # el cliente puede cortar antes
+                    for part in parts:
+                        self._event({"choices": [{"delta": {"content": part},
+                                                  "finish_reason": None}]})
+                        pause.wait(reply.chunk_delay)
+                    self._event({"choices": [{"delta": {}, "finish_reason": reply.finish_reason}],
+                                 "usage": reply.usage})
+                    self.wfile.write(b"data: [DONE]\n\n")
 
             def _event(self, payload):
                 self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))

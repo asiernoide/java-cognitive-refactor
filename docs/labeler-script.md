@@ -69,7 +69,7 @@ Cada técnica recibe una puntuación:
 | Lambda Reduce | 3 | Patrón directo |
 | Extract Method | 2 | Heurística compuesta |
 
-Se seleccionan las **2 técnicas con mayor puntuación**. Si hay empate, se prioriza la técnica con **mayor valor de su métrica de activación** (la métrica que la activa cuando es `> 0`; en `extract_method`, el número de condiciones cumplidas de su heurística). Las técnicas con puntuación inferior a 2 no se seleccionan.
+Se seleccionan las **2 técnicas con mayor puntuación**. Si hay empate, se prioriza la técnica con **mayor valor de su métrica de activación** (la métrica que la activa cuando es `> 0`). Si también coincide, gana la que aparece antes en este documento.
 
 Por ejemplo, un método con `nested_if_chains` y `map_candidate_loops` positivos recibe las etiquetas `collapse_ifs` y `lambda_map`; si además cumpliera la heurística de `extract_method`, esta se descarta por tener menor puntuación.
 
@@ -82,13 +82,23 @@ Por ejemplo, un método con `nested_if_chains` y `map_candidate_loops` positivos
 
 El CSV de salida contiene todas las columnas originales más las 5 columnas `refactor_*` (p. ej. `refactor_extract_method`) con valor `1` o `0`. Es el **dataset clasificado que consume `refactor_loop.py`**.
 
-Además, si el CSV de entrada ya contiene columnas `refactor_*` (etiquetas de referencia), el script imprime una comparativa de acierto y recall por label antes de sobrescribirlas con sus predicciones.
+Además, si el CSV de entrada ya contiene columnas `refactor_*` (etiquetas de referencia), el script imprime la precisión, el recall y el F1 por técnica antes de sobrescribirlas con sus predicciones.
 
 ## Uso
 
 ```bash
 python metrics_classifier.py
 ```
+
+## Comparación con el etiquetado original
+
+`compare_labelers.py` mide cuánto se parecen los recomendadores al etiquetado original, que leía el código fuente. El script de aquel etiquetado se perdió, pero se conservan sus etiquetas para 989 métodos.
+
+El CSV de referencia necesita, por método, las métricas que usa el clasificador y las etiquetas originales (`refactor_*`). Si además trae `refactor_*_metrics`, se compara también la primera versión del recomendador.
+
+- **Precisión, recall y F1** por técnica. `micro` junta todas las etiquetas; `macro` es la media de las cinco técnicas, y pesa igual una con 8 casos que una con 467.
+- **`--random-forest`** entrena un Random Forest por técnica (300 árboles, `class_weight="balanced_subsample"`) con las etiquetas originales y las métricas numéricas. Todos los recomendadores se evalúan entonces solo sobre el 25 % de los métodos, que el modelo no ha visto. El reparto depende de `--seed`.
+- La referencia no es una verdad absoluta: mide el parecido con otro etiquetador automático, no si la técnica recomendada mejora el método.
 
 ## Limitaciones
 

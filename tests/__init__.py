@@ -27,6 +27,7 @@ os.environ.update({
     "DATA_DIR": str(_SANDBOX / "data"),
     "PROJECTS_DIR": str(_SANDBOX / "projects"),
     "WORK_DIR": str(_SANDBOX / "out"),
+    "CLASSIFIED_DATASET": str(_SANDBOX / "classified.csv"),
     # LLM: puerto 9 (discard) en local; los tests que lo necesitan levantan su propio servidor.
     "LLM_BASE_URL": "http://127.0.0.1:9/v1",
     "LLM_API_KEY": "test-key",

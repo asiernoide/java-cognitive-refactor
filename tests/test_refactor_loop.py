@@ -21,9 +21,10 @@ from unittest import mock
 import pandas as pd
 
 import refactor_loop as rl
-from lib import refactor_log
+from lib import lambda_rescoring, refactor_log, scoring
+from lib.techniques import TARGETS
 from tests.support import (FIXTURES, JAR, FakeLLMServer, Reply, TempDirTestCase,
-                           captured_output, commit_subjects, is_clean, known_bug, line_of,
+                           captured_output, commit_subjects, git, init_repo, is_clean, line_of,
                            requires_git, requires_java, rmtree)
 
 REL_FILE = "src/main/java/com/example/Catalog.java"
@@ -126,7 +127,8 @@ class FakeRefactorLLM:
         if batch is not None:
             return self._batch(batch)
         technique = EXTRACT if "response_format" in request else None
-        out = self.rewrite(self._record("single", method_name(java_source(user)), technique, None))
+        out = self.rewrite(self._record("single", method_name(java_source(user)), technique,
+                                        previous_error(user)))
         if out is HTTP_500:
             return Reply(status=500)
         if out is None:
@@ -143,7 +145,7 @@ class FakeRefactorLLM:
         for m in batch["methods"]:
             for technique in m["techniques"]:
                 call = self._record("batch", method_name(m["signature"]), technique,
-                                    m.get("error") or None)
+                                    m.get("errors", {}).get(technique))
                 out = self.rewrite(call)
                 if out is HTTP_500:
                     return Reply(status=500)
@@ -169,6 +171,11 @@ def batch_payload(text):
     except ValueError:
         return None
     return data if isinstance(data, dict) and isinstance(data.get("methods"), list) else None
+
+
+def previous_error(text):
+    """Error del intento anterior en una petición individual (va detrás del código)."""
+    return text.rpartition("```")[2].strip() or None
 
 
 def java_source(text):
@@ -210,11 +217,8 @@ def method_block(text, name):
 
 
 class LoopHarness:
-    """Proyecto de ejemplo, copia de trabajo y LLM simulado para ejecutar el bucle.
-
-    Es el único punto de la suite que conoce los nombres de configuración de
-    refactor_loop: si el bucle se reorganiza, solo hay que actualizar run().
-    """
+    """Proyecto de ejemplo, copia de trabajo y LLM simulado para ejecutar el bucle. La
+    configuración llega por variables de entorno, como en una ejecución real."""
 
     def __init__(self, root: Path, add_cleanup, rewrite, labels, unusable_batches=False):
         self.root = root
@@ -236,24 +240,21 @@ class LoopHarness:
     def add_row(self, line, techniques, name=None):
         self.lines[line] = name or f"line{line}"
         self.rows.append({"project": PROJECT, "file": REL_FILE, "method_start_line": line,
-                          **{t: int(t in techniques) for t in rl.TARGETS}})
+                          **{t: int(t in techniques) for t in TARGETS}})
 
-    def run(self, *cli_args, mode="stream", cyclo_penalty=1.0):
+    def run(self, *cli_args, mode="stream", cyclo_penalty=1.0, **settings):
         pd.DataFrame(self.rows).to_csv(self.dataset, index=False)
-        config = {
-            "PROJECTS_DIR": str(self.projects), "WORK_DIR": str(self.work),
-            "CLASSIFIED_DATASET": self.dataset, "LOG_PATH": self.log,
-            "REFACTOR_MODE": mode, "CYCLO_PENALTY": float(cyclo_penalty),
-            "MAX_CYCLO_DELTA_PCT": 0.0, "RUN_TESTS": "never", "RNG": random.Random(42),
-            "REFACTOR_BATCH_RETRIES": 2, "REFACTOR_STREAM_FALLBACK": True,
-            "REFACTOR_BATCH_MAX_METHODS": 3, "REFACTOR_BATCH_OUTPUT_BUDGET": 10 ** 6,
+        env = {
+            "DATA_DIR": self.root, "PROJECTS_DIR": self.projects, "WORK_DIR": self.work,
+            "CLASSIFIED_DATASET": self.dataset, "LLM_BASE_URL": self.server.base_url,
+            "REFACTOR_MODE": mode, "REFACTOR_CYCLO_PENALTY": cyclo_penalty,
+            "REFACTOR_BATCH_RETRIES": 2, "REFACTOR_STREAM_FALLBACK": 1,
+            "REFACTOR_BATCH_MAX_METHODS": 3, "REFACTOR_BATCH_OUTPUT_BUDGET": 10 ** 6, **settings,
         }
-        argv = ["refactor_loop.py", "--log", str(self.log), "--quiet", *cli_args]
+        argv = ["refactor_loop.py", "--quiet", *cli_args]
         with contextlib.ExitStack() as stack:
-            for name, value in config.items():
-                stack.enter_context(mock.patch.object(rl, name, value))
             stack.enter_context(mock.patch.object(rl.ast, "JAVA_ANALYZER_JAR", str(JAR)))
-            stack.enter_context(mock.patch.dict("os.environ", {"LLM_BASE_URL": self.server.base_url}))
+            stack.enter_context(mock.patch.dict("os.environ", {k: str(v) for k, v in env.items()}))
             stack.enter_context(mock.patch("time.sleep"))  # esperas entre reintentos
             stack.enter_context(mock.patch.object(sys, "argv", argv))
             self.output = stack.enter_context(captured_output())
@@ -270,11 +271,15 @@ class LoopHarness:
     def work_text(self) -> str:
         return (self.work_repo / REL_FILE).read_text(encoding="utf-8")
 
-    def entries(self) -> list[dict]:
-        if not self.log.exists():
+    def entries(self, log=None) -> list[dict]:
+        log = log or self.log
+        if not log.exists():
             return []
-        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()
                 if line.strip()]
+
+    def events(self, event) -> list[dict]:
+        return [e for e in self.entries() if e.get("event") == event]
 
     def method_entries(self, name) -> list[dict]:
         return [e for e in self.entries() if self.lines.get(e.get("start_line")) == name]
@@ -436,9 +441,10 @@ class DecisionTests(SharedRunsTestCase):
                 # stripAll cambia la firma.
                 self.assertEqual(summary["valid_candidate_rows"], 2)
                 self.assertEqual(summary["rows_with_candidate_cc"], 2)
-                # En batch, los que fallan se reintentan y cada intento deja su fila.
+                # Los que fallan se reintentan (dos veces) y cada intento deja su fila; en
+                # batch hay además un último intento individual.
                 invalid = summary["invalid_candidate_rows"]
-                self.assertEqual(invalid, 2) if mode == "stream" else self.assertGreater(invalid, 2)
+                self.assertEqual(invalid, {"stream": 2 * 3, "batch": 2 * 4}[mode])
                 self.assertEqual(summary["status_kept"], 1)
                 self.assertEqual(summary["methods"], len(MIXED_LABELS))
 
@@ -453,7 +459,24 @@ class DecisionTests(SharedRunsTestCase):
         stream, batch = self.runs["stream"], self.runs["batch"]
         self.assertEqual(stream.work_text(), batch.work_text())
         for name in MIXED_LABELS:
-            self.assertEqual(stream.status(name) == ACCEPTED, batch.status(name) == ACCEPTED, name)
+            self.assertEqual(stream.status(name), batch.status(name), name)
+
+    def test_stream_and_batch_retry_and_log_in_the_same_way(self):
+        def attempts(run, name):
+            """Cada intento: petición (inicial o reintento), resultado y motivo."""
+            return [(e["origin"].endswith("_retry"), e["valid"], e.get("reason"))
+                    for e in run.method_entries(name)
+                    if e["event"] == refactor_log.CANDIDATE and e["origin"] != "stream_fallback"]
+
+        stream, batch = self.runs["stream"], self.runs["batch"]
+        for name in ("trimAll", "upperAll", "stripAll"):
+            self.assertEqual(attempts(stream, name), attempts(batch, name), name)
+        self.assertEqual([retry for retry, _valid, _reason in attempts(stream, "stripAll")],
+                         [False, True, True])
+        fields = [{e["event"]: set(e) - {"retry", "methods", "start_lines", "technique", "file",
+                                         "start_line", "signature", "tokens"}
+                   for e in run.entries()} for run in (stream, batch)]
+        self.assertEqual(*fields)
 
 
 @requires_java
@@ -488,9 +511,70 @@ class ExtractMethodTests(SharedRunsTestCase):
         kept = [e for e in run.method_entries("countNonEmpty") if e.get("status") == ACCEPTED]
         self.assertEqual((kept[0]["base_cc"], kept[0]["chosen_cc"]), (6, 3))
 
+    def test_rescoring_a_log_reproduces_a_run_with_another_lambda(self):
+        def accepted(run, penalty):
+            return {run.lines[k[2]] for k in lambda_rescoring.decisions_for(run.entries(), penalty)}
+
+        def applied(run):
+            return {name for name in run.lines.values() if run.status(name) == ACCEPTED}
+
+        self.assertEqual(accepted(self.lenient, 1), applied(self.lenient))
+        self.assertEqual(accepted(self.lenient, 5), applied(self.strict))
+        self.assertEqual(accepted(self.strict, 1), {"countNonEmpty"})
+
     def test_the_cyclomatic_penalty_can_reject_a_refactor(self):
         self.assertEqual(self.strict.status("countNonEmpty"), "keep_original")
         self.assertIn(method_block(self.strict.original, "countNonEmpty"), self.strict.work_text())
+
+
+@requires_java
+@requires_git
+class AddedCodeTests(HarnessMixin, TempDirTestCase):
+    """Todo el código que añade un candidato cuenta, sea cual sea la técnica (#1)."""
+
+    def test_helpers_count_for_every_technique(self):
+        main, helpers = FAKE_EXTRACT
+        answers = {"stream": main + "\n\n" + helpers[0],   # dos declaraciones en el texto
+                   "batch": (main, helpers)}                # new_methods en una técnica lambda
+        for mode, answer in answers.items():
+            with self.subTest(mode=mode):
+                run = self.harness(lambda call: answer, {"countPositive": [MAP]}).run(mode=mode)
+                self.assertEqual(run.status("countPositive"), "keep_original")
+                candidate, = [e for e in run.events("candidate") if e["valid"]]
+                self.assertEqual((candidate["main_cc"], candidate["extracted_cc"],
+                                  candidate["candidate_cc"]), (0, 6, 6))
+                self.assertEqual(candidate["new_method_count"], 1)
+                self.assertNotIn("countPositiveRows", run.work_text())
+
+    def test_an_added_method_that_cannot_be_measured_invalidates_the_candidate(self):
+        main, helpers = REAL_EXTRACT
+        cases = {"no es un método": "int notAMethod = 0;",
+                 "ya existe en la clase": "private int untouched(int b) { return b; }"}
+        for label, extra in cases.items():
+            with self.subTest(case=label):
+                run = self.harness(lambda call: (main, helpers + [extra]),
+                                   {"countNonEmpty": [EXTRACT]}).run()
+                self.assertEqual(run.status("countNonEmpty"), "no_valid_candidate")
+                self.assertFalse(any(e["valid"] for e in run.events("candidate")))
+                self.assertRegex(run.events("candidate")[0]["reason"], "métodos nuevos|ya existen")
+
+    def test_a_candidate_cannot_damage_the_rest_of_the_class(self):
+        # Cierra la clase antes de tiempo: parsea, pero el resto de métodos cambian de clase.
+        broken = TRIM_WITH_STREAMS + "\n}\nclass Rest {"
+        run = self.harness(lambda call: broken, {"trimAll": [MAP]}).run()
+        self.assertEqual(run.status("trimAll"), "no_valid_candidate")
+        self.assertEqual(run.work_text(), run.original)
+
+    def test_methods_of_the_same_file_do_not_interfere_across_batches(self):
+        # Con lotes de 3, el 4.º método se prepara antes de aplicar los otros tres, que
+        # cambian las líneas del fichero.
+        names = {"trimAll": "trim", "upperAll": "toUpperCase", "lowerAll": "toLowerCase",
+                 "stripAll": "strip"}
+        run = self.harness(lambda call: stream_version(call.method, names[call.method]),
+                           {name: [MAP] for name in names}).run(mode="batch")
+        self.assertEqual({name: run.status(name) for name in names},
+                         dict.fromkeys(names, ACCEPTED))
+        self.assertEqual(len(run.llm.calls), 4)   # ni reintentos ni fallback
 
 
 @requires_java
@@ -523,15 +607,29 @@ class RobustnessTests(HarnessMixin, TempDirTestCase):
         self.assertEqual(run.status("countNonEmpty"), ACCEPTED)
         self.assertEqual(len(run.refactor_commits()), 2)
 
-    def test_batch_retries_send_the_error_back_to_the_llm(self):
+    def test_the_limit_only_counts_pending_methods_with_a_technique(self):
+        for mode in ("stream", "batch"):
+            with self.subTest(mode=mode):
+                run = self.harness(lambda call: stream_version(call.method, "trim"),
+                                   {"untouched": [], "trimAll": [MAP], "upperAll": [MAP],
+                                    "lowerAll": [MAP]})
+                requested = []
+                for _ in range(3):
+                    run.run("--limit", "1", mode=mode)
+                    requested.append(run.llm.methods_requested())
+                self.assertEqual(requested, [{"trimAll"}, {"upperAll"}, {"lowerAll"}])
+                self.assertEqual(run.status("untouched"), "no_technique")
+
+    def test_retries_send_the_error_back_to_the_llm(self):
         def rewrite(call):
             return None if call.attempt == 0 else TRIM_WITH_STREAMS
 
-        run = self.harness(rewrite, {"trimAll": [MAP]}).run(mode="batch")
-        self.assertEqual(run.status("trimAll"), ACCEPTED)
-        retries = [c for c in run.llm.calls if c.kind == "batch" and c.attempt > 0]
-        self.assertTrue(retries)
-        self.assertTrue(all(c.error for c in retries))
+        for mode in ("stream", "batch"):
+            with self.subTest(mode=mode):
+                run = self.harness(rewrite, {"trimAll": [MAP]}).run(mode=mode)
+                self.assertEqual(run.status("trimAll"), ACCEPTED)
+                self.assertEqual([bool(c.error) for c in run.llm.calls], [False, True])
+                self.assertEqual([e["retry"] for e in run.events("llm_call")], [False, True])
 
     def test_methods_not_found_are_not_logged_as_valid(self):
         for mode in ("stream", "batch"):
@@ -543,13 +641,129 @@ class RobustnessTests(HarnessMixin, TempDirTestCase):
                 self.assertEqual([e["status"] for e in missing], ["not_found"])
                 self.assertIsNot(missing[0].get("valid"), True)
 
-    def test_batch_retries_are_logged_as_llm_calls(self):
+    def test_each_recommended_technique_is_retried(self):
+        """La técnica que falla se reintenta aunque la otra del método haya ido bien (#13)."""
         def rewrite(call):
-            return None if call.attempt == 0 else TRIM_WITH_STREAMS
+            if call.technique == FILTER_MAP and call.attempt == 0:
+                return None
+            return TRIM_WITH_STREAMS
 
-        run = self.harness(rewrite, {"trimAll": [MAP]}).run(mode="batch")
-        calls = [e for e in run.entries() if e["event"] == refactor_log.LLM_CALL]
-        self.assertEqual([e["retry"] for e in calls], [False, True])
+        run = self.harness(rewrite, {"trimAll": [MAP, FILTER_MAP]}).run(mode="batch")
+        self.assertEqual([(c.technique, bool(c.error)) for c in run.llm.calls],
+                         [(MAP, False), (FILTER_MAP, False), (FILTER_MAP, True)])
+        candidates = [(e["technique"], e["origin"], e["valid"]) for e in run.events("candidate")]
+        self.assertCountEqual(candidates, [(MAP, "batch", True), (FILTER_MAP, "batch", False),
+                                           (FILTER_MAP, "batch_retry", True)])
+        self.assertEqual(run.status("trimAll"), ACCEPTED)
+
+    def test_the_individual_fallback_only_repeats_the_failed_technique(self):
+        def rewrite(call):
+            if call.technique == FILTER_MAP and call.kind == "batch":
+                return "public List<String> trimAll(List<String> input) { return input"
+            return TRIM_WITH_STREAMS
+
+        run = self.harness(rewrite, {"trimAll": [MAP, FILTER_MAP], "upperAll": []})
+        run.run(mode="batch")
+        self.assertEqual(sum(c.technique == MAP for c in run.llm.calls), 1)
+        self.assertEqual([c.kind for c in run.llm.calls if c.technique != MAP],
+                         ["batch", "batch", "batch", "single"])
+        valid = [(e["technique"], e["origin"]) for e in run.events("candidate") if e["valid"]]
+        self.assertCountEqual(valid, [(MAP, "batch"), (FILTER_MAP, "stream_fallback")])
+        self.assertEqual(len(run.events("decision")), 2)   # una por método
+
+    def test_a_technique_that_never_works_does_not_block_the_method(self):
+        def rewrite(call):
+            return TRIM_WITH_STREAMS if call.technique == MAP else "nada"
+
+        run = self.harness(rewrite, {"trimAll": [MAP, FILTER_MAP]}).run(mode="batch")
+        self.assertEqual(run.status("trimAll"), ACCEPTED)
+
+    def test_logged_tokens_match_what_the_provider_reports(self):
+        """Todas las llamadas (lote, reintentos, individuales) suman, y solo una vez (#14)."""
+        def rewrite(call):
+            if call.method == "upperAll":
+                return None if call.kind == "batch" else stream_version("upperAll", "toUpperCase")
+            return stream_version(call.method, "trim")
+
+        for mode in ("stream", "batch"):
+            with self.subTest(mode=mode):
+                run = self.harness(rewrite, {"trimAll": [MAP], "upperAll": [MAP], "lowerAll": [MAP]})
+                run.run(mode=mode)
+                calls = run.events("llm_call")
+                self.assertEqual(len(calls), len(run.server.requests))
+                self.assertEqual({(e["prompt_tokens"], e["completion_tokens"], e["tokens"])
+                                  for e in calls}, {(10, 5, 15)})
+                summary = refactor_log.summarize(run.entries())
+                self.assertEqual(summary["llm_tokens"], 15 * len(run.server.requests))
+                self.assertEqual(summary["llm_prompt_tokens"], 10 * len(run.server.requests))
+                # en un lote los tokens no se pueden atribuir a un candidato
+                for e in run.events("candidate"):
+                    self.assertEqual("tokens" in e, e["origin"].startswith("stream") and e["valid"])
+
+    def test_truncated_output_is_not_repaired(self):
+        truncated = TRIM_WITH_STREAMS[:TRIM_WITH_STREAMS.rindex("}")]
+        run = self.harness(lambda call: truncated, {"trimAll": [MAP]}).run()
+        self.assertNotEqual(run.status("trimAll"), ACCEPTED)
+        self.assertIn("no parsea", run.events("candidate")[0]["reason"])
+
+    def test_an_answer_with_the_wrong_types_is_rejected(self):
+        for answer in ({"main_method": ["x"]}, {"main_method": TRIM_WITH_STREAMS, "new_methods": [{}]},
+                       {"main_method": TRIM_WITH_STREAMS, "new_methods": "x"}):
+            with self.subTest(answer=answer):
+                run = self.harness(None, {"trimAll": [EXTRACT]})
+                run.server.responder = lambda request: json.dumps(answer)
+                run.run()
+                self.assertEqual(run.status("trimAll"), "no_valid_candidate")
+                self.assertIn("formato", run.events("candidate")[0]["reason"])
+
+    def test_the_status_tells_no_answer_from_a_bad_answer(self):
+        for mode in ("stream", "batch"):
+            for answer, status in ((HTTP_500, "llm_error"), (None, "no_valid_candidate")):
+                with self.subTest(mode=mode, status=status):
+                    run = self.harness(lambda call: answer, {"trimAll": [EXTRACT]})
+                    if answer is None:
+                        run.server.responder = lambda request: json.dumps({"main_method": "", "refactors": []})
+                    run.run(mode=mode)
+                    self.assertEqual(run.status("trimAll"), status)
+
+    def test_a_missing_dataset_is_an_error(self):
+        run = self.harness(None, {"trimAll": [MAP]})
+        with self.assertRaisesRegex(SystemExit, "dataset clasificado"):
+            run.run(CLASSIFIED_DATASET=self.tmp / "no_existe.csv")
+        self.assertFalse(run.work.exists())
+
+    def test_a_truncated_batch_is_split_and_the_reason_logged(self):
+        """Repetir el mismo lote se volvería a truncar: se parte (#12)."""
+        run = self.harness(lambda call: stream_version(call.method, "trim"),
+                           {"trimAll": [MAP], "upperAll": [MAP]})
+        answer = run.llm.__call__
+
+        def responder(request):
+            batch = batch_payload(request["messages"][-1]["content"])
+            if len(batch["methods"]) > 1:
+                return Reply(content='{"refactors": [{"id": 0', finish_reason="length")
+            return answer(request)
+        run.server.responder = responder
+        run.run(mode="batch")
+        calls = run.events("llm_call")
+        self.assertEqual([(e["methods"], e["ok"]) for e in calls], [(2, False), (1, True), (1, True)])
+        self.assertIn("finish_reason=length", calls[0]["reason"])
+        self.assertEqual({run.status(m) for m in ("trimAll", "upperAll")}, {ACCEPTED})
+
+    def test_an_endpoint_without_key_only_gives_a_warning(self):
+        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]})
+        with mock.patch.dict("os.environ", {"LLM_API_KEY": ""}):
+            run.run()
+        self.assertEqual(run.status("trimAll"), ACCEPTED)
+        self.assertIn("LLM_API_KEY", run.output.getvalue())
+        self.assertNotIn("authorization", run.server.requests[0]["headers"])
+
+    def test_unusable_responses_also_count_their_tokens(self):
+        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]},
+                           unusable_batches=True).run(mode="batch")
+        failed = [e for e in run.events("llm_call") if not e["ok"]]
+        self.assertTrue(failed)
+        self.assertEqual({e["tokens"] for e in failed}, {15})
 
     def test_unusable_batch_responses_fall_back_to_single_requests(self):
         run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]},
@@ -560,73 +774,210 @@ class RobustnessTests(HarnessMixin, TempDirTestCase):
 
 @requires_java
 @requires_git
-class KnownBugTests(HarnessMixin, TempDirTestCase):
-    """Comportamiento esperado que hoy falla; cada test enlaza su issue."""
+class RunIsolationTests(HarnessMixin, TempDirTestCase):
+    """Cada experimento parte del mismo código y no se mezcla con los demás (#3, #4)."""
 
-    @known_bug(1)
-    def test_helpers_count_for_every_technique(self):
-        main, helpers = FAKE_EXTRACT
-        run = self.harness(lambda call: main + "\n\n" + helpers[0],
-                           {"countPositive": [MAP]}).run()
-        self.assertEqual(run.status("countPositive"), "keep_original")
+    @staticmethod
+    def rewrite(call):
+        return {"trimAll": TRIM_WITH_STREAMS, "countNonEmpty": REAL_EXTRACT}[call.method]
 
-    @known_bug(3)
-    def test_a_fresh_run_starts_from_the_original_code(self):
-        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]}).run()
-        run.run("--fresh")
-        bases = [e["base_cc"] for e in run.method_entries("trimAll") if "base_cc" in e]
-        self.assertEqual(bases[-1], 1)
+    LABELS = {"trimAll": [MAP], "countNonEmpty": [EXTRACT]}
 
-    @known_bug(4)
-    def test_a_dry_run_does_not_block_a_later_real_run(self):
-        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]}).run("--dry-run")
+    def bases(self, run, log=None):
+        return {e["start_line"]: e["base_cc"] for e in run.entries(log)
+                if e.get("event") == "decision" and "base_cc" in e}
+
+    def branches(self, repo):
+        return git(repo, "branch", "--list", "previa/*", "--format=%(refname:short)").split()
+
+    def test_two_fresh_runs_with_different_penalties_share_the_base_code(self):
+        run = self.harness(self.rewrite, self.LABELS).run(cyclo_penalty=0)
+        first = self.bases(run)
+        self.assertEqual(len(run.refactor_commits()), 2)
+
+        run.run("--fresh", cyclo_penalty=5)
+        self.assertEqual(self.bases(run), first)
+        # con λ = 5 la extracción ya no compensa: solo queda el refactor de trimAll
+        self.assertEqual(len(run.refactor_commits()), 1)
+        self.assertEqual({e["cyclo_penalty"] for e in run.events("run_config")}, {5.0})
+
+        # los refactors de la primera ejecución siguen en una rama
+        previous, = self.branches(run.work_repo)
+        subjects = git(run.work_repo, "log", "--format=%s", previous).splitlines()
+        self.assertEqual(sum(s.startswith("refactor: ") for s in subjects), 2)
+
+        run.run("--fresh", cyclo_penalty=5)
+        self.assertIn(previous, self.branches(run.work_repo))
+
+    def test_resuming_with_another_configuration_is_rejected(self):
+        run = self.harness(self.rewrite, self.LABELS).run(cyclo_penalty=0)
+        before = run.entries()
+        with self.assertRaises(SystemExit) as error:
+            run.run(cyclo_penalty=1)
+        self.assertIn("λ: 0.0 en el log, 1.0 ahora", str(error.exception))
+        self.assertEqual(run.entries(), before)
+        self.assertEqual(run.llm.calls, [])
+
+        run.run("--force-resume", cyclo_penalty=1)   # a petición expresa
+        run.run(cyclo_penalty=1)                     # y desde ahí, la última configuración
+        self.assertEqual(len(run.refactor_commits()), 2)
+
+    def test_a_log_without_header_only_gives_a_warning(self):
+        run = self.harness(self.rewrite, {"trimAll": [MAP]})
+        line = next(iter(run.lines))
+        run.log.write_text(json.dumps({"project": PROJECT, "file": REL_FILE, "start_line": line,
+                                       "status": "keep_original"}) + "\n", encoding="utf-8")
         run.run()
+        self.assertIn("no guarda con qué configuración", run.output.getvalue())
+        self.assertEqual(run.llm.calls, [])
+
+    def test_run_ids_have_their_own_log_and_copies(self):
+        run = self.harness(self.rewrite, self.LABELS)
+        for run_id, penalty in (("lambda_0", 0), ("lambda_5", 5)):
+            run.run("--run-id", run_id, cyclo_penalty=penalty)
+        logs = {i: run.root / f"refactor_log_{i}.jsonl" for i in ("lambda_0", "lambda_5")}
+        self.assertEqual(self.bases(run, logs["lambda_0"]), self.bases(run, logs["lambda_5"]))
+        commits = {i: sum(s.startswith("refactor: ") for s in commit_subjects(run.work / i / PROJECT))
+                   for i in logs}
+        self.assertEqual(commits, {"lambda_0": 2, "lambda_5": 1})
+        self.assertFalse(run.log.exists())
+        self.assertFalse(run.work_repo.exists())
+
+    def test_fresh_on_one_project_keeps_the_results_of_the_others(self):
+        run = self.harness(self.rewrite, {"trimAll": [MAP]}).run()
+        with run.log.open("a", encoding="utf-8") as log:
+            log.write(json.dumps({"event": "decision", "schema_version": 2, "project": "other",
+                                  "file": "B.java", "start_line": 1, "status": "kept"}) + "\n")
+        run.run("--fresh", "--project", PROJECT)
+        self.assertEqual([e["project"] for e in run.events("decision")], ["other", PROJECT])
+        # con otro λ quedarían mezcladas dos configuraciones en el mismo log
+        with self.assertRaises(SystemExit):
+            run.run("--fresh", "--project", PROJECT, cyclo_penalty=3)
+        self.assertEqual(len(run.events("decision")), 2)
+
+    def test_a_dry_run_does_not_block_a_later_real_run(self):
+        run = self.harness(self.rewrite, self.LABELS).run("--dry-run")
+        self.assertEqual(run.status("trimAll"), "kept_dry_run")
+        self.assertTrue(all(e["dry_run"] for e in run.entries()))
+        run.run(cyclo_penalty=2)   # ni bloquea la reanudación ni fija la configuración
+        self.assertEqual(run.llm.methods_requested(), set(self.LABELS))
+        self.assertEqual(run.status("trimAll"), ACCEPTED)
+
+    def test_a_fresh_dry_run_does_not_delete_results(self):
+        run = self.harness(self.rewrite, {"trimAll": [MAP]}).run()
+        before = run.entries()
+        run.run("--fresh", "--dry-run")
+        self.assertEqual(run.entries()[:len(before)], before)
         self.assertEqual(len(run.refactor_commits()), 1)
 
-    @known_bug(12)
-    def test_truncated_output_is_not_repaired(self):
-        truncated = TRIM_WITH_STREAMS[:TRIM_WITH_STREAMS.rindex("}")]
-        run = self.harness(lambda call: truncated, {"trimAll": [MAP]}).run()
-        self.assertNotEqual(run.status("trimAll"), ACCEPTED)
 
-    @known_bug(13)
-    def test_each_recommended_technique_is_retried(self):
-        def rewrite(call):
-            if call.technique == FILTER_MAP and call.attempt == 0:
-                return None
-            return TRIM_WITH_STREAMS
+@requires_java
+@requires_git
+class SourceOfTruthTests(HarnessMixin, TempDirTestCase):
+    """El código que se mide, el que recibe el LLM y el que se refactoriza es el mismo (#2)."""
 
-        run = self.harness(rewrite, {"trimAll": [MAP, FILTER_MAP]}).run(mode="batch")
-        valid = {e["technique"] for e in run.method_entries("trimAll") if e.get("valid") is True}
-        self.assertEqual(valid, {MAP, FILTER_MAP})
+    def with_history(self, rewrite, labels):
+        run = self.harness(rewrite, labels)
+        init_repo(run.projects / PROJECT)
+        return run
+
+    def edit_project(self, run):
+        """Cambio local en trimAll que no altera sus líneas ni las de los demás métodos."""
+        edited = run.original.replace("result.add(value.trim());",
+                                      "result.add(value.trim()); // cambio local")
+        self.assertNotEqual(edited, run.original)
+        run.project_file.write_text(edited, encoding="utf-8")
+
+    def source_sent(self, run) -> str:
+        return run.server.requests[-1]["json"]["messages"][-1]["content"]
+
+    def test_uncommitted_changes_reach_the_copy_and_the_llm(self):
+        for mode in ("stream", "batch"):
+            with self.subTest(mode=mode):
+                run = self.with_history(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]})
+                self.edit_project(run)
+                run.run("--dry-run", mode=mode)
+                self.assertEqual(run.work_text(), run.project_file.read_text(encoding="utf-8"))
+                self.assertIn("// cambio local", self.source_sent(run))
+                self.assertNotIn("no es igual que en", run.output.getvalue())
+
+    def test_a_copy_older_than_the_project_gives_a_warning(self):
+        for mode in ("stream", "batch"):
+            with self.subTest(mode=mode):
+                run = self.with_history(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]})
+                run.run("--dry-run", mode=mode)
+                self.edit_project(run)
+                run.run("--dry-run", mode=mode)
+                self.assertIn("no es igual que en", run.output.getvalue())
+                # se envía lo mismo que se va a medir y a sustituir: la versión de la copia
+                self.assertNotIn("// cambio local", self.source_sent(run))
+
+    def test_the_rest_of_the_file_does_not_change(self):
+        """Ni los saltos de línea ni la codificación ni los saltos de página."""
+        variants = {
+            "CRLF": lambda text: text.replace("\n", "\r\n").encode("utf-8"),
+            "ISO-8859-1": lambda text: text.encode("latin-1"),
+            "salto de página": lambda text: text.replace("\n    public", "\n\f    public", 1)
+                                                .encode("utf-8"),
+        }
+        for name, encode in variants.items():
+            for mode in ("stream", "batch"):
+                with self.subTest(variant=name, mode=mode):
+                    run = self.with_history(lambda call: TRIM_WITH_STREAMS.replace("trim)", "trim /*→*/)"),
+                                            {"trimAll": [MAP]})
+                    text = run.original.replace("/** Proyecto", "/** Año. Proyecto")
+                    run.project_file.write_bytes(encode(text))
+                    git(run.projects / PROJECT, "config", "core.autocrlf", "false")
+                    git(run.projects / PROJECT, "commit", "-qam", "variante")
+                    with mock.patch.dict("os.environ", {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0":
+                                                        "core.autocrlf", "GIT_CONFIG_VALUE_0": "false"}):
+                        run.run(mode=mode)
+                    self.assertEqual(run.status("trimAll"), ACCEPTED)
+                    added, deleted, _file = git(run.work_repo, "show", "--numstat", "--format=",
+                                                "HEAD").split()
+                    self.assertLessEqual(int(added), TRIM_WITH_STREAMS.count("\n") + 1)
+                    self.assertLessEqual(int(deleted), 7)   # las líneas de trimAll
+                    result = (run.work_repo / REL_FILE).read_bytes()
+                    self.assertIn("Año".encode("latin-1" if name == "ISO-8859-1" else "utf-8"), result)
+                    self.assertEqual(result.count(b"\r\n"), result.count(b"\n") if name == "CRLF" else 0)
+                    self.assertNotIn("\r", self.source_sent(run))
+
+    def test_each_commit_only_touches_the_file_of_the_method(self):
+        run = self.harness(lambda call: TRIM_WITH_STREAMS, {"trimAll": [MAP]})
+        # un build que deja un fichero en la copia al pasar los tests del proyecto
+        with mock.patch.object(rl.Loop, "_baseline_tests",
+                               lambda self, project, path: (path / "report.txt").write_text("x") and None):
+            run.run()
+        self.assertEqual(run.status("trimAll"), ACCEPTED)
+        self.assertEqual(git(run.work_repo, "show", "--name-only", "--format=", "HEAD").split(),
+                         [REL_FILE])
 
 
 class ScoringTests(unittest.TestCase):
-    """La regla de selección documentada, sin LLM ni Java."""
+    """Regla de selección con candidatos sintéticos (λ = 1)."""
 
-    def setUp(self):
-        for name, value in {"CYCLO_PENALTY": 1.0, "RNG": random.Random(42)}.items():
-            patcher = mock.patch.object(rl, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-
-    @staticmethod
-    def candidate(name, cc, cyclo):
-        return {"technique": name, "cc": cc, "cyclo": cyclo}
+    def select(self, *candidates, base_cyclo=5, rng=None):
+        found = [{"technique": t, "cc": cc, "cyclo": cyclo} for t, cc, cyclo in candidates]
+        best, value = scoring.select_best(found, 10, base_cyclo, 1.0, rng or random.Random(42))
+        return best["technique"], value
 
     def test_highest_penalised_score_wins(self):
-        best, value = rl.select_best([self.candidate("a", 2, 9), self.candidate("b", 4, 3)],
-                                     base_cc=10, base_cyclo=3)
-        self.assertEqual((best["technique"], value), ("b", 6))
+        self.assertEqual(self.select(("a", 2, 9), ("b", 4, 3), base_cyclo=3), ("b", 6))
 
     def test_ties_prefer_the_lower_cyclomatic_complexity(self):
-        best, _ = rl.select_best([self.candidate("a", 5, 4), self.candidate("b", 5, 2)],
-                                 base_cc=10, base_cyclo=5)
-        self.assertEqual(best["technique"], "b")
+        self.assertEqual(self.select(("a", 5, 4), ("b", 5, 2))[0], "b")
 
     def test_cyclomatic_decreases_are_not_rewarded(self):
-        _, value = rl.select_best([self.candidate("a", 8, 1)], base_cc=10, base_cyclo=5)
-        self.assertEqual(value, 2)
+        self.assertEqual(self.select(("a", 8, 1))[1], 2)
+
+    def test_exact_ties_depend_only_on_the_seed_and_the_method(self):
+        def winner(seed, line):
+            rng = scoring.method_rng(seed, ("p", "A.java", line))
+            return self.select(("a", 5, 4), ("b", 5, 4), rng=rng)[0]
+        winners = [winner(42, line) for line in range(50)]
+        self.assertEqual(set(winners), {"a", "b"})
+        self.assertEqual(winners[::-1], [winner(42, line) for line in reversed(range(50))])
+        self.assertNotEqual(winners, [winner(7, line) for line in range(50)])
 
 
 if __name__ == "__main__":

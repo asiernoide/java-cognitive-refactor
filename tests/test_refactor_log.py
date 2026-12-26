@@ -52,6 +52,55 @@ LEGACY = [
 ]
 
 
+class RunFilesTests(TempDirTestCase):
+    """Nombres de los logs de cada ejecución y borrado parcial."""
+
+    def test_run_ids_are_safe_file_names(self):
+        for good in ("lambda_0", "lambda_0.5", "2026-09-10", "v4.1-flash"):
+            self.assertEqual(refactor_log.check_run_id(good), good)
+        for bad in ("", "../x", "a/b", "a b", ".oculto", "w0", "lambda_w3"):
+            with self.subTest(run_id=bad), self.assertRaises(ValueError):
+                refactor_log.check_run_id(bad)
+
+    def test_worker_logs_belong_to_their_run(self):
+        default, named = refactor_log.log_path(self.tmp), refactor_log.log_path(self.tmp, "x")
+        for path in (refactor_log.worker_log_path(default, 0), refactor_log.worker_log_path(named, 0),
+                     refactor_log.worker_log_path(named, 12), named):
+            path.write_text("", encoding="utf-8")
+        self.assertEqual([p.name for p in refactor_log.worker_logs(default)], ["refactor_log_w0.jsonl"])
+        self.assertEqual([p.name for p in refactor_log.worker_logs(named)],
+                         ["refactor_log_x_w0.jsonl", "refactor_log_x_w12.jsonl"])
+
+    def test_forget_removes_everything_about_a_project(self):
+        log = self.tmp / "log.jsonl"
+        entries = [{"event": "run_config"}, {"event": "llm_call", "project": "p"},
+                   {**method(1), "status": "kept"}, {**method(1, project="q"), "status": "kept"}]
+        log.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+        refactor_log.forget(log, {"p"})
+        self.assertEqual(refactor_log.read_log(log), [entries[0], entries[3]])
+        refactor_log.forget(log)
+        self.assertFalse(log.exists())
+        refactor_log.forget(log)   # no falla si no existe
+
+
+class DryRunTests(unittest.TestCase):
+    REAL = [{"event": "run_config", "dry_run": False, "cyclo_penalty": 1.0},
+            {"event": "decision", **method(1), "status": "kept"}]
+    DRY = [{"event": "run_config", "dry_run": True, "cyclo_penalty": 9.0},
+           {"event": "decision", **method(1), "status": "keep_original", "dry_run": True},
+           {"event": "decision", **method(2), "status": "kept_dry_run", "dry_run": True}]
+
+    def test_a_dry_run_does_not_change_the_results_of_a_log(self):
+        summary = refactor_log.summarize(self.REAL + self.DRY)
+        self.assertEqual((summary["methods"], summary["status_kept"], summary["status_kept_dry_run"]),
+                         (1, 1, 0))
+        self.assertEqual(refactor_log.last_run_config(self.REAL + self.DRY)["cyclo_penalty"], 1.0)
+
+    def test_a_log_with_only_dry_runs_can_be_inspected(self):
+        summary = refactor_log.summarize(self.DRY)
+        self.assertEqual((summary["methods"], summary["status_kept_dry_run"]), (2, 1))
+
+
 class LegacyLogTests(unittest.TestCase):
     def setUp(self):
         self.summary = refactor_log.summarize(LEGACY, cc_threshold=15)

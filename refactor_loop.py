@@ -1,1274 +1,483 @@
 """
 Bucle de refactorización con LLM.
 
-Lee el dataset clasificado (analysis/output/aggregated_method_data_metrics_labels.csv,
-columnas refactor_* = 1) y, para cada método, genera candidatos y elige el mejor
-por el score S = ΔCC − λ·max(0, ΔCyclo); aplica y commitea solo si S > 0. Trabaja
-sobre copias (out/), sin tocar projects/. En Extract Method la CC/Ciclomática del
-candidato es el TOTAL (principal + extraídos).
+Lee el dataset clasificado y, para cada método con alguna técnica recomendada:
 
-REFACTOR_MODE=stream: una llamada por técnica; batch: varios métodos en UNA
-llamada con reintentos dirigidos de los fallidos (error exacto como feedback) y
-streaming con guardia de reloj.
+    preparar    localizarlo en la copia de trabajo (out/) y medirlo
+    generar     pedir al LLM un refactor por técnica
+    evaluar     insertar cada refactor en la copia, medirlo y deshacerlo
+    reintentar  las técnicas rechazadas, con su error exacto
+    decidir     aplicar y commitear el mejor si S = ΔCC − λ·max(0, ΔCyclo) > 0
 
-Log: una línea JSON por evento (run_config, llm_call, candidate, filter, decision,
-tests); el esquema está en docs/log-schema.md y `python -m lib.refactor_log LOG`
-resume un log sin contar dos veces los candidatos.
+REFACTOR_MODE solo cambia cómo se pregunta (lib/generation.py): `stream`, una petición por
+técnica; `batch`, varios métodos por petición. projects/ no se modifica nunca.
 
-Config (.env):
-    WORK_DIR, CC_THRESHOLD, REFACTOR_CYCLO_PENALTY (λ),
-    REFACTOR_MAX_CYCLO_DELTA_PCT, REFACTOR_SEED, REFACTOR_MAX_TOKENS,
-    REFACTOR_MODE, REFACTOR_BATCH_MAX_TOKENS, REFACTOR_BATCH_TIMEOUT,
-    REFACTOR_BATCH_RETRIES, REFACTOR_RUN_TESTS, SHOW_TERMINAL, LLM_* (ver README)
+Log: una línea JSON por evento (docs/log-schema.md). `python -m lib.refactor_log LOG` lo
+resume. Configuración: variables REFACTOR_*, LLM_* y de rutas (lib/config.py).
 
 Uso:
     python refactor_loop.py [--project X] [--limit N] [--dry-run]
-                           [--fresh] [--log F] [--resume F] [--quiet]
-    python run_parallel.py -n 4 [--fresh] [--resume F]
+                           [--run-id ID] [--fresh] [--log F] [--resume F]
+                           [--force-resume] [--quiet]
+    python run_parallel.py -n 4 [--run-id ID] [--fresh] [--resume F]
 """
 
 import argparse
-import json
-import os
-import random
-import re
-import subprocess
-import tempfile
-import time
+import sys
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
-from dotenv import load_dotenv
 
 from lib import ast_analyzer as ast
-from lib import llm_client, progress_monitor, refactor_log, workspace
-from lib.refactor_log import CANDIDATE, DECISION, FILTER, LLM_CALL, RUN_CONFIG, TESTS
+from lib import (build_tool, candidates, config, java_source, llm_client, progress_monitor,
+                 refactor_log, run_log, scoring, workspace)
+from lib.candidates import InvalidCandidate
+from lib.generation import BatchCalls, Method, Request, SingleCalls
+from lib.progress import Progress
+from lib.refactor_log import CANDIDATE, FILTER, RUN_CONFIG, TESTS
+from lib.techniques import TARGETS
 
-load_dotenv()
 
-DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
-PROJECTS_DIR = os.getenv("PROJECTS_DIR", "projects")
-WORK_DIR = os.getenv("WORK_DIR", "out")
-CC_THRESHOLD = int(os.getenv("CC_THRESHOLD", "15"))
-CYCLO_PENALTY = float(os.getenv("REFACTOR_CYCLO_PENALTY", "1"))
-MAX_CYCLO_DELTA_PCT = float(os.getenv("REFACTOR_MAX_CYCLO_DELTA_PCT", "0"))
-SEED = int(os.getenv("REFACTOR_SEED", "42"))
-REFACTOR_MAX_TOKENS = int(os.getenv("REFACTOR_MAX_TOKENS", "24000"))
-RUN_TESTS = os.getenv("REFACTOR_RUN_TESTS", "never")
-REFACTOR_MODE = os.getenv("REFACTOR_MODE", "stream")  # stream | batch
-REFACTOR_BATCH_MAX_TOKENS = int(os.getenv("REFACTOR_BATCH_MAX_TOKENS", "100000"))
-REFACTOR_BATCH_TIMEOUT = int(os.getenv("REFACTOR_BATCH_TIMEOUT", "600"))  # guardia mínima, adaptativa
-REFACTOR_BATCH_RETRIES = int(os.getenv("REFACTOR_BATCH_RETRIES", "2"))
-# Deadline para una generación individual en modo stream (una técnica), por si el
-# método es grande. El corte por stream silencioso lo aplica LLM_STALL_TIMEOUT.
-REFACTOR_STREAM_TIMEOUT = int(os.getenv("REFACTOR_STREAM_TIMEOUT", "1800"))
-# Último recurso: reintentar en modo stream (una llamada por método/técnica) los
-# métodos que agotan los reintentos de batch.
-REFACTOR_STREAM_FALLBACK = os.getenv("REFACTOR_STREAM_FALLBACK", "1").strip().lower() \
-    in ("1", "true", "yes", "on")
-# Límites por llamada batch: nº de métodos y tokens de SALIDA estimados. Si se
-# superan, el JSON del modelo se trunca (respuesta vacía/incompleta), así que el
-# lote se trocea antes de llamar.
-REFACTOR_BATCH_MAX_METHODS = int(os.getenv("REFACTOR_BATCH_MAX_METHODS", "3"))
-REFACTOR_BATCH_OUTPUT_BUDGET = int(os.getenv("REFACTOR_BATCH_OUTPUT_BUDGET", "6000"))
+class NotPrepared(Exception):
+    """Un método que no llega al LLM. `status` es su estado final."""
 
-TARGETS = [
-    "refactor_extract_method",
-    "refactor_collapse_ifs_with_and",
-    "refactor_lambda_map",
-    "refactor_lambda_filter_map",
-    "refactor_lambda_reduce",
-]
+    def __init__(self, status: str, reason: str | None = None):
+        super().__init__(reason or status)
+        self.status = status
+        self.reason = reason
 
-# Estados terminales que NO se reintentan al reanudar; el resto (llm_error,
-# not_found, no_valid_candidate, apply_failed) sí se reintenta.
-SETTLED_STATUSES = {"kept", "keep_original", "no_technique", "no_file"}
 
-TECHNIQUE_DESC = {
-    "refactor_extract_method": (
-        "Extract Method: extract cohesive blocks of the method body into new private "
-        "method(s) and call them from the original method. Return the refactored original "
-        "method and the new method(s)."
-    ),
-    "refactor_collapse_ifs_with_and": (
-        "Collapse nested if statements into a single condition using && when it is "
-        "semantically equivalent (the collapsed inner if must not have an else)."
-    ),
-    "refactor_lambda_map": (
-        "Replace a foreach loop that transforms each element into a new collection with "
-        "stream().map(...).collect(...)."
-    ),
-    "refactor_lambda_filter_map": (
-        "Replace a foreach loop with a single if guard and a simple operation inside with "
-        "stream().filter(...).map(...).collect(...)."
-    ),
-    "refactor_lambda_reduce": (
-        "Replace a foreach loop that accumulates a single result (sum, count, "
-        "concatenation, max/min) with stream().reduce(...) or stream().collect(...)."
-    ),
-}
-
-SYSTEM_PROMPT = (
-    "You are an expert Java refactoring assistant specialized in reducing cognitive "
-    "complexity. Respond ONLY with the refactored method's Java source code: no markdown "
-    "fences, no explanations, no commentary. Preserve the exact method signature and the "
-    "behavior of the original code. Return a single method declaration."
-)
-
-SYSTEM_PROMPT_JSON = (
-    "You are an expert Java refactoring assistant specialized in reducing cognitive "
-    "complexity. Respond ONLY with a JSON object with exactly two fields: "
-    "\"main_method\" (the refactored original method as a single Java method declaration, "
-    "with the exact same signature) and \"new_methods\" (an array of new private Java "
-    "method declarations). No other text, no markdown."
-)
-
-SYSTEM_PROMPT_BATCH = (
-    "You are an expert Java refactoring assistant specialized in reducing cognitive "
-    "complexity. You receive a JSON object with an array of Java methods to refactor. "
-    "Respond ONLY with a JSON object with a single field \"refactors\": an array of "
-    "entries. For EVERY method id, provide ONE entry for EACH technique in its "
-    "\"techniques\" array (e.g. if a method lists 2 techniques, output 2 entries for it). "
-    "Each entry must be a JSON object with exactly: \"id\" (the input method id, an "
-    "integer), \"technique\" (one of the allowed techniques for that method), "
-    "\"main_method\" (the refactored original method as a single Java method declaration "
-    "with the exact same signature as the input), and \"new_methods\" (an array of new "
-    "private Java method declarations; an empty array when the technique is not Extract "
-    "Method). Preserve the behavior of every method exactly. No text outside the JSON."
-)
-
-SYSTEM_PROMPT_BATCH_RETRY = (
-    "You are an expert Java refactoring assistant specialized in reducing cognitive "
-    "complexity. You receive a JSON object with an array of Java methods that FAILED in "
-    "a previous refactoring attempt. Each method includes an \"error\" field with the "
-    "exact error (typically a Java parser/compile error) that the previous attempt "
-    "produced. Respond ONLY with a JSON object with a single field \"refactors\": an "
-    "array of entries, one per input method id (every method must be retried). Each "
-    "entry must be a JSON object with exactly: \"id\" (the input method id, an integer), "
-    "\"technique\" (one of the allowed techniques for that method), \"main_method\" (the "
-    "refactored original method as a single Java method declaration with the exact same "
-    "signature as the input), and \"new_methods\" (an array of new private Java method "
-    "declarations; an empty array when the technique is not Extract Method). FIX the "
-    "error shown in each method's \"error\" field: the result MUST be syntactically "
-    "valid Java that parses. Preserve behavior exactly. No text outside the JSON."
-)
-
-RNG = random.Random(SEED)
-LOG_PATH = DATA_DIR / "refactor_log.jsonl"
-# Dataset clasificado (main.py -> aggregate_method_data.py -> metrics_classifier.py):
-# es la fuente del bucle; incluye la columna `project` y las técnicas `refactor_*`.
-CLASSIFIED_DATASET = (
-    Path(__file__).resolve().parent / "analysis" / "output"
-    / "aggregated_method_data_metrics_labels.csv"
-)
+@dataclass
+class Outcome:
+    """Lo que se ha conseguido de un método hasta ahora."""
+    method: Method
+    candidates: list[dict] = field(default_factory=list)
+    failed: dict[str, str] = field(default_factory=dict)  # técnica sin candidato: motivo
+    answered: bool = False                                # el LLM ha devuelto algo para él
 
 
 # ---------------------------------------------------------------------------
-# Progreso en vivo y reanudación
+# Preparar
 # ---------------------------------------------------------------------------
 
-def fmt_eta(seconds: float) -> str:
-    s = int(seconds)
-    return "%dh%02dm" % (s // 3600, (s % 3600) // 60)
-
-
-class Progress:
-    """Progreso en vivo: línea \\r + checkpoint cada N métodos."""
-
-    def __init__(self, total: int, labeled_total: int, checkpoint_every: int = 25,
-                 quiet: bool = False):
-        self.total = total
-        self.labeled_total = labeled_total
-        self.checkpoint_every = checkpoint_every
-        self.quiet = quiet
-        self.processed = 0
-        self.labeled_done = 0
-        self.resume_skipped = 0
-        self.counts = {}
-        self.t0 = time.time()
-        self._last = 0.0
-
-    def update(self, status: str, labeled: bool = False, resumed: bool = False):
-        self.processed += 1
-        if resumed:
-            # los reanudados se cuentan una sola vez (via resume_skipped)
-            self.resume_skipped += 1
-        else:
-            self.counts[status] = self.counts.get(status, 0) + 1
-            if labeled:
-                self.labeled_done += 1
-        self._render_live()
-        if self.processed % self.checkpoint_every == 0:
-            self._render_checkpoint()
-
-    def _counts_str(self) -> str:
-        parts = ["%s=%d" % (k, v) for k, v in sorted(self.counts.items())]
-        if self.resume_skipped:
-            parts.append("reanudados=%d" % self.resume_skipped)
-        return " ".join(parts)
-
-    def _rate(self):
-        elapsed = time.time() - self.t0
-        return self.processed / elapsed if elapsed > 0 else 0.0, elapsed
-
-    def _eta(self):
-        """ETA por el ritmo de métodos etiquetados (los rápidos van a ~60/s)."""
-        elapsed = time.time() - self.t0
-        if self.labeled_done <= 0 or elapsed <= 0:
-            return "?"
-        labeled_rate = self.labeled_done / elapsed
-        remaining_labeled = max(0, self.labeled_total - self.labeled_done)
-        remaining_total = max(0, self.total - self.processed)
-        remaining_fast = max(0, remaining_total - remaining_labeled)
-        eta_labeled = remaining_labeled / labeled_rate if labeled_rate > 0 else 0.0
-        eta_fast = remaining_fast / 60.0 if remaining_fast > 0 else 0.0
-        return fmt_eta(eta_labeled + eta_fast)
-
-    def _render_live(self):
-        if self.quiet:
-            return
-        now = time.time()
-        if now - self._last < 2:
-            return
-        self._last = now
-        rate, elapsed = self._rate()
-        print("\r[%s] %d/%d métodos (%d con técnica) | ETA %s | %s     " % (
-            fmt_eta(elapsed), self.processed, self.total, self.labeled_done,
-            self._eta(), self._counts_str()), end="", flush=True)
-
-    def _render_checkpoint(self):
-        _, elapsed = self._rate()
-        print("\n[CHECKPOINT] %d/%d métodos (%d con técnica) | transcurrido %s | ETA %s | %s"
-              % (self.processed, self.total, self.labeled_done, fmt_eta(elapsed),
-                 self._eta(), self._counts_str()), flush=True)
-
-    def finish(self):
-        print("\n--- Fin del bucle ---")
-        print(self._counts_str(), flush=True)
-
-
-def load_done_keys(resume_path: Path | None = None) -> set[tuple[str, str, int]]:
-    """Métodos ya procesados (project, file, start_line) para reanudar sin repetir."""
-    path = resume_path or LOG_PATH
-    keys = set()
-    if not path.exists():
-        return keys
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            try:
-                e = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            # Solo los estados "asentados" cuentan como hechos; los fallos
-            # (llm_error, not_found, no_valid_candidate, apply_failed) se reintentan.
-            if e.get("status") in SETTLED_STATUSES and e.get("start_line") is not None:
-                keys.add((e["project"], e["file"], int(e["start_line"])))
-    return keys
-
-
-# ---------------------------------------------------------------------------
-# Utilidades de fichero / código
-# ---------------------------------------------------------------------------
-
-def read_lines(path: Path):
-    with open(path, encoding="utf-8", errors="replace") as f:
-        return f.read().splitlines(keepends=True)
-
-
-def write_lines(path: Path, lines):
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write("".join(lines))
-
-
-def file_eol(path: Path) -> str:
-    with open(path, "rb") as f:
-        head = f.read(4096)
-    return "\r\n" if b"\r\n" in head else "\n"
-
-
-def clean_code(content: str) -> str:
-    code = content.strip()
-    if code.startswith("```"):
-        code = code.split("```", 2)[1] if code.count("```") >= 2 else code[3:]
-    code = code.strip()
-    # Quitar líneas sueltas de fence (p.ej. "java") que algunos modelos dejan
-    lines = code.split("\n")
-    while lines and (not lines[0].strip() or lines[0].strip().lower() == "java"):
-        lines.pop(0)
-    code = "\n".join(lines).strip()
-    if not code.endswith("}"):
-        code = code.rstrip() + "\n}"
-    return code
-
-
-def reindent(code: str, base_indent: str) -> list[str]:
-    """Normaliza la indentación del bloque devuelto por el LLM usando como
-    referencia relativa la indentación de la primera línea no vacía (la firma
-    del método), y la re-posiciona a la indentación base del método original."""
-    raw = code.strip("\n")
-    lines = raw.split("\n")
-    first = next((i for i, l in enumerate(lines) if l.strip()), 0)
-    decl_indent = len(lines[first]) - len(lines[first].lstrip())
-    out = []
-    for l in lines:
-        if l.strip():
-            rel = max(0, (len(l) - len(l.lstrip())) - decl_indent)
-            out.append(base_indent + " " * rel + l.strip())
-        else:
-            out.append("")
-    return out
-
-
-def apply_candidate(full_path: Path, base: dict, main_code: str, new_methods: list[str]) -> bool:
-    """Reemplaza el método original por main_code e inserta new_methods (si hay)
-    justo después del método, dentro de la clase. Devuelve True si se aplicó."""
-    start, end = base["method_start_line"], base["method_end_line"]
-    lines = read_lines(full_path)
-    if start < 1 or end > len(lines):
-        return False
-    eol = file_eol(full_path)
-    base_indent = re.match(r"^[ \t]*", lines[start - 1]).group(0)
-    block = reindent(main_code, base_indent)
-
-    replacement = [l + eol for l in block]
-    for nm in new_methods or []:
-        nm_block = reindent(nm, base_indent)
-        replacement.append(eol)  # línea en blanco separadora
-        replacement.extend(l + eol for l in nm_block)
-
-    lines[start - 1:end] = replacement
-    write_lines(full_path, lines)
-    return True
-
-
-# ---------------------------------------------------------------------------
-# LLM y candidatos
-# ---------------------------------------------------------------------------
-
-def extract_source(full_path: Path, base: dict) -> str:
-    lines = read_lines(full_path)
-    start, end = base["method_start_line"], base["method_end_line"]
-    return "".join(lines[start - 1:end])
-
-
-def measure_method_snippet(source: str) -> dict | None:
-    """Mide un método aislado (p.ej. extraído) envolviéndolo en una clase temporal."""
-    code = "class T {\n" + source + "\n}\n"
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile("w", suffix=".java", delete=False,
-                                         encoding="utf-8") as f:
-            f.write(code)
-            tmp = f.name
-        return ast.analyze_method(tmp, 2)
-    finally:
-        if tmp:
-            os.unlink(tmp)
-
-
-def looks_like_java_method(code: str) -> bool:
-    """Guard: rechaza salidas vacías o que no parecen un método Java."""
-    stripped = (code or "").strip()
-    return len(stripped) >= 20 and "(" in stripped and "{" in stripped
-
-
-def request_refactor(client, technique: str, signature: str, source: str):
-    """Pide al LLM el refactor de un método y devuelve (main_code, new_methods, usage).
-
-    Extract Method usa el contrato JSON (main_method + new_methods); el resto de
-    técnicas devuelven solo el código Java del método.
-    """
-    if technique == "refactor_extract_method":
-        user = (
-            f"Refactor this method to reduce its cognitive complexity using the technique: "
-            f"{TECHNIQUE_DESC[technique]}. Keep the exact signature `{signature}` for "
-            "main_method. Do not change behavior.\n\n```java\n" + source + "\n```"
-        )
-        data, usage = client.chat_json([
-            {"role": "system", "content": SYSTEM_PROMPT_JSON},
-            {"role": "user", "content": user},
-        ], max_tokens=REFACTOR_MAX_TOKENS, timeout=REFACTOR_STREAM_TIMEOUT, stream=True)
-        return data.get("main_method", ""), data.get("new_methods") or [], usage
-
-    user = (
-        f"Refactor this method to reduce its cognitive complexity using the technique: "
-        f"{TECHNIQUE_DESC[technique]}. Keep the exact signature `{signature}`. "
-        "Do not change behavior. Return only the Java code.\n\n```java\n" + source + "\n```"
-    )
-    content, usage = client.chat([
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": user},
-    ], max_tokens=REFACTOR_MAX_TOKENS, timeout=REFACTOR_STREAM_TIMEOUT, stream=True)
-    return clean_code(content), [], usage
-
-
-def try_technique(client, project: str, work_path: Path, rel_file: str, start_line: int,
-                  base: dict, technique: str, locate_sig: str) -> dict | None:
-    """Aplica una técnica (LLM → aplicar → medir → deshacer) y devuelve el candidato."""
-    source = extract_source(work_path / rel_file, base)
-    signature = base["method_signature"]
-    where = dict(project=project, file=rel_file, start_line=start_line,
-                 signature=signature, technique=technique)
-
-    try:
-        main_code, new_methods, usage = request_refactor(client, technique, signature, source)
-    except llm_client.LLMError as e:
-        log_entry(LLM_CALL, **where, mode="stream", ok=False, reason=f"LLM error: {e}")
-        return None
-    tokens = (usage or {}).get("total_tokens", 0)
-    log_entry(LLM_CALL, **where, mode="stream", ok=True, tokens=tokens)
-
-    if not looks_like_java_method(main_code):
-        log_rejected_candidate(**where, reason="salida del LLM vacía o demasiado corta")
-        return None
-
-    return evaluate_candidate(work_path, rel_file, base, locate_sig, technique,
-                              main_code, new_methods, project, tokens=tokens,
-                              start_line=start_line)
-
-
-def evaluate_candidate(work_path: Path, rel_file: str, base: dict, locate_sig: str,
-                       technique: str, main_code: str, new_methods: list,
-                       project: str, tokens: int = 0,
-                       start_line: int | None = None) -> dict | None:
-    """Aplica → mide → revierte. En Extract la CC/Ciclomática del candidato es el
-    TOTAL (principal + extraídos), para no reducir la CC artificialmente."""
-    full_path = work_path / rel_file
-    signature = base["method_signature"]
-    where = dict(project=project, file=rel_file, start_line=start_line,
-                 signature=signature, technique=technique)
-
-    if not apply_candidate(full_path, base, main_code, new_methods):
-        log_rejected_candidate(**where, reason="no se pudo insertar el candidato en el fichero")
-        return None
-
-    # validar parseo y firma (re-localiza por firma cualificada, estable ante cambios)
-    measured = ast.analyze_method_by_signature(str(full_path), locate_sig)
-    workspace.git_restore(work_path, rel_file)  # deshacer el cambio
-
-    if measured is None:
-        log_rejected_candidate(**where, reason="no parsea o no se encuentra el método")
-        return None
-    if measured.get("method_signature") != signature:
-        log_rejected_candidate(**where, reason="la firma cambió")
-        return None
-
-    main_cc = int(measured["cognitive_complexity"])
-    main_cyclo = int(measured["cyclomatic_complexity"])
-    extracted_cc = 0
-    extracted_cyclo = 0
-    extracted_loc = 0
-    extracted_inv = 0
-    if technique == "refactor_extract_method":
-        for nm in new_methods:
-            m = measure_method_snippet(nm)
-            if m is not None:
-                extracted_cc += int(m["cognitive_complexity"])
-                extracted_cyclo += int(m["cyclomatic_complexity"])
-                extracted_loc += int(m["loc"])
-                extracted_inv += int(m["method_invocations"])
-
-    return {
-        "technique": technique,
-        "cc": main_cc + extracted_cc,
-        "cyclo": main_cyclo + extracted_cyclo,
-        "loc": int(measured["loc"]) + extracted_loc,
-        "invocations": int(measured["method_invocations"]) + extracted_inv,
-        "tokens": tokens,
-        "code": main_code,
-        "new_methods": new_methods,
-        "main_cc": main_cc,
-        "extracted_cc": extracted_cc,
-        "main_cyclo": main_cyclo,
-        "extracted_cyclo": extracted_cyclo,
-    }
-
-
-def select_best(candidates: list[dict], base_cc: int, base_cyclo: int) -> tuple[dict | None, float]:
-    """
-    Mejor candidato por S = ΔCC − λ·max(0, ΔCyclo); solo se aplica si S > 0.
-    Empates: menor ciclomática, luego aleatorio (semilla fija).
-    """
-    best = None
-    best_key = None
-    for c in candidates:
-        dcc = base_cc - c["cc"]
-        dcyclo = c["cyclo"] - base_cyclo
-        score = dcc - CYCLO_PENALTY * max(0, dcyclo)
-        c["score"] = round(score, 3)
-        key = (-score, c["cyclo"], RNG.random())
-        if best_key is None or key < best_key:
-            best_key = key
-            best = c
-    return best, (best or {}).get("score", 0.0)
-
-
-# ---------------------------------------------------------------------------
-# Log
-# ---------------------------------------------------------------------------
-
-def log_entry(event: str, **fields):
-    """Añade una entrada al log con su tipo de evento y la versión del esquema."""
-    entry = {"event": event, "schema_version": refactor_log.SCHEMA_VERSION, **fields}
-    entry.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%S"))
-    with open(LOG_PATH, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-
-
-def log_rejected_candidate(project: str, file: str, start_line: int | None, signature: str,
-                           technique: str, reason: str) -> None:
-    """Candidato generado por el LLM que no llega a medirse (no válido)."""
-    log_entry(CANDIDATE, project=project, file=file, start_line=start_line,
-              signature=signature, technique=technique, valid=False, reason=reason)
-
-
-def log_decision(project: str, file: str, start_line: int, status: str, **fields) -> None:
-    """Resultado final de un método en este pase (`status` decide la reanudación)."""
-    log_entry(DECISION, project=project, file=file, start_line=start_line,
-              status=status, **fields)
-
-
-def _repo_commit() -> dict:
-    """Commit del código del bucle y si tiene cambios sin commitear (reproducibilidad)."""
-    repo = str(Path(__file__).resolve().parent)
-    unknown = {"git_commit": None, "git_dirty": None}
-    try:
-        head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
-                              capture_output=True, text=True, timeout=30)
-        dirty = subprocess.run(["git", "-C", repo, "status", "--porcelain",
-                                "--untracked-files=no"],
-                               capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return unknown
-    if head.returncode != 0:
-        return unknown
-    return {"git_commit": head.stdout.strip(), "git_dirty": bool(dirty.stdout.strip())}
-
-
-def log_run_config(client, args) -> None:
-    """Cabecera de la ejecución: lo necesario para saber cómo se generó el log."""
-    batch = REFACTOR_MODE == "batch"
-    log_entry(RUN_CONFIG,
-              cyclo_penalty=CYCLO_PENALTY, max_cyclo_delta_pct=MAX_CYCLO_DELTA_PCT,
-              cc_threshold=CC_THRESHOLD, seed=SEED, mode=REFACTOR_MODE,
-              model=client.model, temperature=client.temperature,
-              reasoning_effort=client.reasoning_effort, max_tokens=REFACTOR_MAX_TOKENS,
-              batch_max_methods=REFACTOR_BATCH_MAX_METHODS if batch else None,
-              batch_retries=REFACTOR_BATCH_RETRIES if batch else None,
-              stream_fallback=REFACTOR_STREAM_FALLBACK,
-              projects=sorted(args.project.split(",")) if args.project else None,
-              limit=args.limit, dry_run=args.dry_run, **_repo_commit())
-
-
-# ---------------------------------------------------------------------------
-# Tests (cronometraje empírico por proyecto)
-# ---------------------------------------------------------------------------
-
-def detect_build_tool(project_path: Path) -> str | None:
-    if (project_path / "pom.xml").exists():
-        return "mvn"
-    if (project_path / "build.gradle").exists() or (project_path / "build.gradle.kts").exists():
-        return "gradle"
-    if (project_path / "build.xml").exists():
-        return "ant"
-    return None
-
-
-def run_tests_timed(project_path: Path) -> dict | None:
-    tool = detect_build_tool(project_path)
-    if tool is None:
-        return None
-    cmds = {"mvn": ["mvn", "-q", "test"], "gradle": ["gradle", "test"], "ant": ["ant", "test"]}
-    t0 = time.time()
-    try:
-        r = subprocess.run(cmds[tool], cwd=str(project_path), capture_output=True,
-                           text=True, timeout=1800)
-        return {
-            "tool": tool,
-            "wall_seconds": round(time.time() - t0, 1),
-            "success": r.returncode == 0,
-        }
-    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-        return {"tool": tool, "wall_seconds": None, "success": False, "error": str(e)}
-
-
-# ---------------------------------------------------------------------------
-# Bucle principal
-# ---------------------------------------------------------------------------
-
-def techniques_for(row) -> list[str]:
+def techniques_for(row) -> tuple[str, ...]:
     """Técnicas activas (refactor_* = 1) de una fila del dataset clasificado."""
-    return [t for t in TARGETS if int(row.get(t) or 0) == 1]
+    return tuple(t for t in TARGETS if int(row.get(t) or 0) == 1)
 
 
-def locate_original(project: str, rel_file: str, start_line: int):
-    """Localiza el método en el proyecto ORIGINAL y devuelve su identidad estable.
+def prepare(cfg: config.Config, project: str, work_path: Path, row) -> Method:
+    """Localiza y mide un método en la copia de trabajo. Lanza NotPrepared si no se puede.
 
-    Devuelve (orig_path, firma cualificada, métricas) o None si no se encuentra.
-    La firma cualificada "Clase.nombre(tipos)" es única y sobrevive a los refactors.
+    La línea del dataset solo vale en el proyecto original. De ahí se saca la firma con su
+    clase, que es única y no cambia con los refactors, y con ella se busca en la copia.
     """
-    orig_path = Path(PROJECTS_DIR) / project / rel_file
-    orig_meta = ast.analyze_method(str(orig_path), start_line)
-    if orig_meta is None:
-        return None
-    enclosing = orig_meta.get("enclosing_class") or ""
-    locate_sig = f"{enclosing}.{orig_meta['method_signature']}" if enclosing \
-        else orig_meta["method_signature"]
-    return orig_path, locate_sig, orig_meta
-
-
-def generate_stream_candidates(client, project: str, work_path: Path, rel_file: str,
-                               start_line: int, base: dict, techniques: list[str],
-                               locate_sig: str, stats: dict) -> list[dict]:
-    """Genera candidatos en modo stream (una llamada LLM por técnica)."""
-    candidates = []
-    for t in techniques:
-        cand = try_technique(client, project, work_path, rel_file, start_line, base, t,
-                             locate_sig)
-        if cand is not None:
-            candidates.append(cand)
-        stats["candidates"] += 1
-    return candidates
-
-
-def process_method(project: str, work_path: Path, row, client, dry_run: bool, stats: dict) -> str:
-    """Procesa un método y devuelve su estado (checkpoint de reanudación)."""
-    rel_file = str(row["file"])
-    start_line = int(row["method_start_line"])
+    rel_file, start_line = str(row["file"]), int(row["method_start_line"])
     full_path = work_path / rel_file
     if not full_path.is_file():
-        stats["skipped_no_file"] += 1
-        log_decision(project, rel_file, start_line, "no_file",
-                     reason="archivo no existe en la copia")
-        return "no_file"
-
+        raise NotPrepared("no_file", "archivo no existe en la copia")
     techniques = techniques_for(row)
     if not techniques:
-        stats["skipped_no_technique"] += 1
-        log_decision(project, rel_file, start_line, "no_technique")
-        return "no_technique"
+        raise NotPrepared("no_technique")
 
-    # Identidad estable desde el ORIGINAL: firma cualificada (única y estable ante refactors)
-    located = locate_original(project, rel_file, start_line)
-    if located is None:
-        stats["skipped_not_found"] += 1
-        log_decision(project, rel_file, start_line, "not_found",
-                     reason="método no localizado en el proyecto original")
-        return "not_found"
-    _orig_path, locate_sig, orig_meta = located
-
-    # Localizar en la COPIA por firma cualificada (estable ante cambios de línea)
-    base = ast.analyze_method_by_signature(str(full_path), locate_sig)
+    original_path = cfg.projects_dir / project / rel_file
+    original = ast.analyze_method(str(original_path), start_line)
+    if original is None:
+        raise NotPrepared("not_found", "método no localizado en el proyecto original")
+    enclosing = original.get("enclosing_class")
+    signature = original["method_signature"]
+    base = ast.analyze_method_by_signature(
+        str(full_path), f"{enclosing}.{signature}" if enclosing else signature)
     if base is None:
-        stats["skipped_not_found"] += 1
-        log_decision(project, rel_file, start_line, "not_found",
-                     signature=orig_meta["method_signature"],
-                     reason="método no localizado en la copia (firma cualificada)")
-        return "not_found"
+        raise NotPrepared("not_found", f"método no localizado en la copia: {signature}")
 
-    candidates = generate_stream_candidates(client, project, work_path, rel_file, start_line,
-                                            base, techniques, locate_sig, stats)
-    return finalize_method(project, work_path, rel_file, start_line,
-                           base["method_signature"], locate_sig,
-                           int(base["cognitive_complexity"]),
-                           int(base["cyclomatic_complexity"]),
-                           candidates, dry_run, stats)
+    source = java_source.extract_source(full_path, base)
+    # Distinto si el proyecto ha cambiado desde que se creó la copia o si la copia ya tiene
+    # refactorizado ese método. Los finales de línea no cuentan.
+    if java_source.extract_source(original_path, original).splitlines() != source.splitlines():
+        print(f"[AVISO] {full_path}: {signature} no es igual que en {original_path}; se "
+              f"refactoriza la versión de la copia. Usa --fresh o --run-id para partir de "
+              f"copias nuevas.")
+    return Method(project, work_path, rel_file, start_line, techniques, base, source)
 
 
-def _apply_cyclo_cap(project: str, rel_file: str, start_line: int, signature: str,
-                     base_cc: int, base_cyclo: int, candidates: list[dict],
-                     stats: dict) -> list[dict] | None:
-    """Filtra candidatos por el cap opcional de ciclomática (0 = sin límite).
+# ---------------------------------------------------------------------------
+# Generar, evaluar, reintentar y decidir
+# ---------------------------------------------------------------------------
 
-    Devuelve la lista permitida, o None si todos superan el cap (mantener original).
-    """
-    if MAX_CYCLO_DELTA_PCT <= 0:
-        return candidates
+class Loop:
+    """Una ejecución del bucle: configuración, LLM, log y recuento de resultados."""
 
-    ref_cyclo = base_cyclo if base_cyclo > 0 else 1
-    allowed = [c for c in candidates
-               if (c["cyclo"] - ref_cyclo) / ref_cyclo * 100 <= MAX_CYCLO_DELTA_PCT]
-    if allowed:
-        if len(allowed) < len(candidates):
-            log_entry(FILTER, project=project, file=rel_file, start_line=start_line,
-                      signature=signature, base_cc=base_cc, base_cyclo=base_cyclo,
-                      discarded=[c["technique"] for c in candidates
-                                 if not any(c is a for a in allowed)],
-                      reason=f"descartados candidatos con Δciclomática > {MAX_CYCLO_DELTA_PCT}%")
+    def __init__(self, cfg: config.Config, client, log: run_log.RunLog):
+        self.cfg = cfg
+        self.log = log
+        self.stats = Counter()
+        self.generator = (BatchCalls if cfg.mode == "batch" else SingleCalls)(client, cfg, log)
+        # Último intento individual de lo que un lote no consigue
+        self.fallback = SingleCalls(client, cfg, log, origin="stream_fallback") \
+            if cfg.mode == "batch" and cfg.stream_fallback else None
+
+    def process(self, methods: list[Method]) -> list[str]:
+        """Procesa un grupo de métodos y devuelve el estado final de cada uno."""
+        outcomes = [Outcome(m) for m in methods]
+        rejected = self._round(self.generator, outcomes, {i: Request(m, m.techniques)
+                                                          for i, m in enumerate(methods)})
+        for _ in range(self.cfg.retries):
+            if not rejected:
+                break
+            self.stats["reintentos"] += 1
+            rejected = self._round(self.generator, outcomes, rejected)
+        if self.fallback:
+            self._round(self.fallback, outcomes, {i: Request(o.method, tuple(o.failed))
+                                                  for i, o in enumerate(outcomes) if o.failed})
+        return [self._decide(o) for o in outcomes]
+
+    def _round(self, generator, outcomes: list[Outcome], requests: dict[int, Request]) -> dict[int, Request]:
+        """Pide al LLM lo que falta y lo evalúa. Actualiza `outcomes` y devuelve lo que se
+        puede reintentar: las técnicas rechazadas, con su error. Las que se han quedado sin
+        respuesta no, porque el generador ya ha repetido la petición."""
+        if not requests:
+            return {}
+        answers = generator.generate(list(requests.values()))
+        retry = {}
+        for position, (i, request) in enumerate(requests.items()):
+            outcome = outcomes[i]
+            unanswered = answers.unanswered.get(position, {})
+            rejected = self._evaluate(outcome, request, answers.proposals.get(position, []), unanswered)
+            outcome.answered = outcome.answered or len(unanswered) < len(request.techniques)
+            outcome.failed = {**{t: e for t, e in outcome.failed.items() if t not in request.techniques},
+                              **unanswered, **rejected}
+            if rejected:
+                retry[i] = Request(outcome.method, tuple(rejected), rejected)
+        return retry
+
+    def _evaluate(self, outcome: Outcome, request: Request, proposals: list,
+                  unanswered: dict[str, str]) -> dict[str, str]:
+        """Mide las propuestas de un método. Devuelve {técnica: error} con las que no dan
+        ningún candidato válido."""
+        method, errors, solved = outcome.method, {}, set()
+        for p in proposals:
+            entry = {**method.where, "technique": p.technique, "origin": p.origin}
+            if p.technique not in request.techniques:
+                self.log.rejected(**entry, reason=f"técnica '{p.technique}' no permitida")
+                continue
+            self.stats["candidatos"] += 1
+            try:
+                measured = candidates.evaluate(method.work_path, method.file,
+                                               candidates.method_id(method.base),
+                                               p.main_method, p.new_methods)
+            except InvalidCandidate as e:
+                errors[p.technique] = str(e)
+                self.log.rejected(**entry, reason=str(e))
+                continue
+            solved.add(p.technique)
+            outcome.candidates.append({"technique": p.technique, "origin": p.origin,
+                                       "tokens": p.tokens, "code": p.main_method,
+                                       "new_methods": p.new_methods, **measured})
+        for technique in request.techniques:
+            if technique not in solved | errors.keys() | unanswered.keys():
+                errors[technique] = "el LLM no devolvió ningún refactor con esta técnica"
+                self.log.rejected(**method.where, technique=technique,
+                                  origin="batch_retry" if request.errors else "batch",
+                                  reason=errors[technique])
+        return {t: errors[t] for t in request.techniques if t in errors and t not in solved}
+
+    def _decide(self, outcome: Outcome) -> str:
+        """Elige el mejor candidato por score, lo aplica si compensa y registra la decisión."""
+        method = outcome.method
+        status, fields = self._choose(outcome)
+        self.log.decision(**method.where, status=status, base_cc=method.cc,
+                          base_cyclo=method.cyclo, **fields)
+        self.stats[status] += 1
+        return status
+
+    def _choose(self, outcome: Outcome) -> tuple[str, dict]:
+        """Estado final del método y los demás campos de su decisión."""
+        method = outcome.method
+        if not outcome.candidates:
+            reasons = " | ".join(dict.fromkeys(outcome.failed.values()))[:300]
+            if not outcome.answered:
+                return "llm_error", {"reason": f"el LLM no ha dado ninguna respuesta utilizable: {reasons}"}
+            return "no_valid_candidate", {"reason": f"ninguna técnica dio un candidato válido: {reasons}"}
+
+        allowed = self._within_cyclo_limit(method, outcome.candidates)
+        if not allowed:
+            return "keep_original", {
+                "decision": "keep_original",
+                "reason": "todos los candidatos superan el límite de ciclomática (safety)"}
+
+        rng = scoring.method_rng(self.cfg.seed, (method.project, method.file, method.start_line))
+        best, score = scoring.select_best(allowed, method.cc, method.cyclo, self.cfg.cyclo_penalty, rng)
+        if score <= 0:
+            self._log_candidates(method, allowed, applied=None)
+            return "keep_original", {
+                "decision": "keep_original", "best_technique": best["technique"], "score": score,
+                "reason": f"ninguna versión merece la pena (mejor score {score:.2f} <= 0)"}
+
+        applied = self._apply(method, best)
+        self._log_candidates(method, allowed, applied=best if applied else None)
+        if not applied:
+            return "apply_failed", {"best_technique": best["technique"], "score": score,
+                                    "reason": "no se pudo aplicar el cambio"}
+        # La decisión no repite los campos candidate_* del candidato aplicado (es el de
+        # kept=true); solo los resume como chosen_* (ver docs/log-schema.md).
+        dry_run = self.log.dry_run
+        return refactor_log.ACCEPTED_DRY_RUN if dry_run else refactor_log.ACCEPTED, {
+            "decision": "kept(dry-run)" if dry_run else "kept+commit",
+            "technique": best["technique"], "chosen_cc": best["cc"], "chosen_cyclo": best["cyclo"],
+            "chosen_loc": best["loc"], "chosen_invocations": best["invocations"], "score": score}
+
+    def _within_cyclo_limit(self, method: Method, found: list[dict]) -> list[dict]:
+        """Candidatos que respetan REFACTOR_MAX_CYCLO_DELTA_PCT (0 = sin límite)."""
+        limit = self.cfg.max_cyclo_delta_pct
+        if limit <= 0:
+            return found
+        reference = max(1, method.cyclo)
+        allowed = [c for c in found if (c["cyclo"] - reference) / reference * 100 <= limit]
+        if allowed and len(allowed) < len(found):
+            self.log.write(FILTER, **method.where, base_cc=method.cc, base_cyclo=method.cyclo,
+                           discarded=[c["technique"] for c in found if c not in allowed],
+                           reason=f"descartados candidatos con Δciclomática > {limit}%")
         return allowed
 
-    stats["kept_original"] += 1
-    log_decision(project, rel_file, start_line, "keep_original",
-                 signature=signature, base_cc=base_cc, base_cyclo=base_cyclo,
-                 decision="keep_original",
-                 reason="todos los candidatos superan el límite de ciclomática (safety)")
-    return None
+    def _log_candidates(self, method: Method, found: list[dict], applied: dict | None) -> None:
+        """Registra cada candidato válido con su score; `kept` solo es True en el que se
+        aplica al método (en ninguno si el método se queda como estaba)."""
+        for c in found:
+            tokens = {"tokens": c["tokens"]} if c["tokens"] is not None else {}
+            self.log.write(CANDIDATE, **method.where, technique=c["technique"], origin=c["origin"],
+                           base_cc=method.cc, base_cyclo=method.cyclo,
+                           candidate_cc=c["cc"], candidate_cyclo=c["cyclo"],
+                           candidate_loc=c["loc"], candidate_invocations=c["invocations"],
+                           main_cc=c["main_cc"], extracted_cc=c["extracted_cc"],
+                           main_cyclo=c["main_cyclo"], extracted_cyclo=c["extracted_cyclo"],
+                           new_method_count=c["new_method_count"], score=c["score"], **tokens,
+                           valid=True, kept=(c is applied))
 
+    def _apply(self, method: Method, best: dict) -> bool:
+        """Aplica el candidato elegido y lo commitea (en un dry-run, lo deshace)."""
+        full_path = method.work_path / method.file
+        # Las líneas pueden haber cambiado con los refactors de otros métodos del fichero
+        current = candidates.find_method(candidates.methods_of(full_path),
+                                         candidates.method_id(method.base))
+        if current is None or not java_source.apply_candidate(full_path, current, best["code"],
+                                                              best["new_methods"]):
+            return False
+        if self.log.dry_run:
+            workspace.git_restore(method.work_path, method.file)
+        else:
+            workspace.git_commit(
+                method.work_path,
+                f"refactor: {best['technique'].removeprefix('refactor_')} CC {method.cc}->{best['cc']} "
+                f"{method.file} {method.base['method_signature']}", method.file)
+        return True
 
-def log_candidates(project: str, rel_file: str, start_line: int, signature: str,
-                   base_cc: int, base_cyclo: int, candidates: list[dict],
-                   applied: dict | None) -> None:
-    """Registra cada candidato válido con su score; `kept` solo es True en el que se
-    aplica al método (en ninguno si el método se queda como estaba)."""
-    for c in candidates:
-        log_entry(CANDIDATE, project=project, file=rel_file, start_line=start_line,
-                  signature=signature, technique=c["technique"],
-                  base_cc=base_cc, base_cyclo=base_cyclo,
-                  candidate_cc=c["cc"], candidate_cyclo=c["cyclo"],
-                  candidate_loc=c["loc"], candidate_invocations=c["invocations"],
-                  main_cc=c.get("main_cc"), extracted_cc=c.get("extracted_cc"),
-                  main_cyclo=c.get("main_cyclo"), extracted_cyclo=c.get("extracted_cyclo"),
-                  score=c.get("score"), tokens=c["tokens"],
-                  valid=True, kept=(c is applied))
+    # --- Un proyecto ---------------------------------------------------------
 
+    def run_project(self, project: str, work_path: Path, rows: list, progress: Progress) -> None:
+        """Prepara los métodos pendientes de un proyecto, los agrupa y los procesa."""
+        baseline = self._baseline_tests(project, work_path)
+        group = []
+        for row in rows:
+            try:
+                method = prepare(self.cfg, project, work_path, row)
+            except NotPrepared as e:
+                self.log.decision(project=project, file=str(row["file"]),
+                                  start_line=int(row["method_start_line"]), status=e.status,
+                                  **({"reason": e.reason} if e.reason else {}))
+                self.stats[e.status] += 1
+                progress.update(e.status)
+                continue
+            if group and not self.generator.fits([*group, method]):
+                self._run_group(group, progress)
+                group = []
+            group.append(method)
+        if group:
+            self._run_group(group, progress)
+        self._tests_after(project, work_path, baseline)
 
-def apply_best_candidate(work_path: Path, rel_file: str, signature: str, locate_sig: str,
-                         base_cc: int, best: dict, dry_run: bool, stats: dict) -> str | None:
-    """Aplica el mejor candidato (re-localizando por firma) y lo deja o lo deshace.
+    def _run_group(self, group: list[Method], progress: Progress) -> None:
+        for status in self.process(group):
+            progress.update(status, labeled=True)
 
-    Devuelve cómo quedó (`kept+commit` o `kept(dry-run)`), o None si no se pudo aplicar.
-    """
-    full_path = work_path / rel_file
-    current = ast.analyze_method_by_signature(str(full_path), locate_sig)
-    if current is None or not apply_candidate(full_path, current, best["code"], best["new_methods"]):
-        stats["apply_failed"] += 1
+    # --- Suite del proyecto (REFACTOR_RUN_TESTS) -----------------------------
+
+    def _baseline_tests(self, project: str, work_path: Path) -> dict | None:
+        """Suite del proyecto antes de refactorizar."""
+        if self.cfg.run_tests == "never" or self.log.dry_run:
+            return None
+        tool = build_tool.detect(work_path)
+        if tool and (self.cfg.run_tests == "always" or build_tool.has_tests(work_path)):
+            print(f"[tests] baseline {project} ...")
+            return run_tests_timed(tool)
         return None
 
-    if dry_run:
-        workspace.git_restore(work_path, rel_file)
-        decision = "kept(dry-run)"
-        stats["kept_dry_run"] += 1
-    else:
-        workspace.git_commit(
-            work_path,
-            f"refactor: {best['technique'].replace('refactor_', '')} CC {base_cc}->{best['cc']} "
-            f"{rel_file} {signature}",
-        )
-        decision = "kept+commit"
-        stats["kept_committed"] += 1
-    return decision
+    def _tests_after(self, project: str, work_path: Path, baseline: dict | None) -> None:
+        """Repite la suite tras el pase del proyecto y registra los tiempos."""
+        if baseline is None:
+            return
+        after = run_tests_timed(build_tool.detect(work_path))
+        self.log.write(TESTS, project=project,
+                       baseline_seconds=baseline["wall_seconds"], baseline_success=baseline["success"],
+                       after_seconds=after["wall_seconds"], after_success=after["success"])
+        print(f"[tests] {project}: baseline={baseline} after={after}")
 
 
-def finalize_method(project: str, work_path: Path, rel_file: str, start_line: int,
-                    signature: str, locate_sig: str, base_cc: int, base_cyclo: int,
-                    candidates: list[dict], dry_run: bool, stats: dict) -> str:
-    """Elige por score, aplica de forma permanente, commitea y loguea."""
-    if not candidates:
-        stats["no_valid_candidate"] += 1
-        log_decision(project, rel_file, start_line, "no_valid_candidate",
-                     signature=signature, base_cc=base_cc, base_cyclo=base_cyclo,
-                     reason="ninguna técnica generó un candidato válido")
-        return "no_valid_candidate"
-
-    # cap opcional de ciclomática (0 = sin límite)
-    candidates = _apply_cyclo_cap(project, rel_file, start_line, signature,
-                                  base_cc, base_cyclo, candidates, stats)
-    if candidates is None:
-        return "keep_original"
-
-    # Selección por score penalizado: S = ΔCC − λ·max(0, ΔCyclo)
-    best, score = select_best(candidates, base_cc, base_cyclo)
-    where = dict(signature=signature, base_cc=base_cc, base_cyclo=base_cyclo)
-
-    if score <= 0:
-        log_candidates(project, rel_file, start_line, signature, base_cc, base_cyclo,
-                       candidates, applied=None)
-        stats["kept_original"] += 1
-        log_decision(project, rel_file, start_line, "keep_original", **where,
-                     decision="keep_original", best_technique=best["technique"], score=score,
-                     reason=f"ninguna versión merece la pena (mejor score {score:.2f} <= 0)")
-        return "keep_original"
-
-    decision = apply_best_candidate(work_path, rel_file, signature, locate_sig, base_cc,
-                                    best, dry_run, stats)
-    log_candidates(project, rel_file, start_line, signature, base_cc, base_cyclo,
-                   candidates, applied=best if decision else None)
-    if decision is None:
-        log_decision(project, rel_file, start_line, "apply_failed", **where,
-                     best_technique=best["technique"], score=score,
-                     reason="no se pudo aplicar el cambio")
-        return "apply_failed"
-
-    # La decisión no repite los campos candidate_* del candidato aplicado (es el de
-    # kept=true); solo los resume como chosen_* (ver docs/log-schema.md).
-    log_decision(project, rel_file, start_line, "kept", **where, decision=decision,
-                 technique=best["technique"], chosen_cc=best["cc"],
-                 chosen_cyclo=best["cyclo"], chosen_loc=best["loc"],
-                 chosen_invocations=best["invocations"], score=score)
-    stats["methods_refactored"] += 1
-    return "kept"
+def run_tests_timed(tool: build_tool.BuildTool) -> dict:
+    build_tool.clear_test_reports(tool.root)
+    r = build_tool.run(tool.test_command(), tool.root, timeout=1800)
+    results = build_tool.read_test_reports(tool.root)
+    return {"tool": tool.name, "wall_seconds": round(r.seconds, 1),
+            "success": r.ok and all(results.values())}
 
 
-def batch_entry(project: str, work_path: Path, row) -> tuple[dict | None, str | None]:
-    """Prepara un método para el batch: (entry, None) o (None, estado de error).
-    La source se toma del proyecto ORIGINAL (baseline)."""
-    rel_file = str(row["file"])
-    start_line = int(row["method_start_line"])
-    full_path = work_path / rel_file
-    if not full_path.is_file():
-        return None, "no_file"
-    techniques = techniques_for(row)
-    if not techniques:
-        return None, "no_technique"
-
-    located = locate_original(project, rel_file, start_line)
-    if located is None:
-        return None, "not_found"
-    orig_path, locate_sig, orig_meta = located
-
-    base = ast.analyze_method_by_signature(str(full_path), locate_sig)
-    if base is None:
-        return None, "not_found"
-
-    return {
-        "project": project,
-        "rel_file": rel_file,
-        "start_line": start_line,
-        "signature": base["method_signature"],
-        "locate_sig": locate_sig,
-        "techniques": techniques,
-        "source": extract_source(orig_path, orig_meta),
-        "base": base,
-        "base_cc": int(base["cognitive_complexity"]),
-        "base_cyclo": int(base["cyclomatic_complexity"]),
-    }, None
-
-
-def _batch_tokens(entries: list[dict]) -> int:
-    """Estima los tokens de SALIDA del batch (deben caber en max_tokens, con margen)."""
-    return int(sum(len(e["source"]) // 3 * max(1, len(e["techniques"])) + 200
-                   for e in entries))
-
-
-def _batch_call(client, entries: list[dict], stats: dict,
-                errors: dict | None = None) -> tuple[dict | None, dict | None]:
-    """Una llamada batch (streaming + guardia de reloj). Con `errors` reenvía los
-    fallidos con el error exacto (prompt de reintento)."""
-    project = entries[0]["project"]
-    methods = []
-    for i, e in enumerate(entries):
-        m = {"id": i, "signature": e["signature"], "techniques": e["techniques"],
-             "source": e["source"]}
-        if errors:
-            m["error"] = errors.get(i, "")
-        methods.append(m)
-    user = json.dumps({"methods": methods}, ensure_ascii=False)
-    system = SYSTEM_PROMPT_BATCH_RETRY if errors else SYSTEM_PROMPT_BATCH
-    est = _batch_tokens(entries)  # guardia adaptativa
-    # Deadline TOTAL generoso: la salida de extract_method puede ser enorme (p. ej.
-    # ~90k tokens en un método grande). El corte por stream silencioso lo hace
-    # LLM_STALL_TIMEOUT en el cliente, así que aquí podemos permitir mucho tiempo.
-    guard = min(2400, max(REFACTOR_BATCH_TIMEOUT, int(est / 30) * 3 + 300))
-    where = dict(project=project, mode="batch", retry=bool(errors), methods=len(entries),
-                 start_lines=[e["start_line"] for e in entries])
-    for attempt in range(3):
-        try:
-            data, usage = client.chat_json([
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ], max_tokens=REFACTOR_BATCH_MAX_TOKENS, timeout=guard, stream=True)
-            log_entry(LLM_CALL, **where, ok=True,
-                      tokens=(usage or {}).get("total_tokens", 0))
-            return data, usage
-        except llm_client.LLMError as e:
-            stats["llm_errors"] += 1
-            log_entry(LLM_CALL, **where, ok=False, reason=f"LLM error: {e}")
-            time.sleep(3 ** attempt)
-    return None, None
-
-
-def _group_refactors(data: dict | None) -> dict[int, list[dict]]:
-    by: dict[int, list[dict]] = {}
-    for r in (data or {}).get("refactors") or []:
-        if isinstance(r, dict) and isinstance(r.get("id"), int):
-            by.setdefault(r["id"], []).append(r)
-    return by
-
-
-def _evaluate_batch_method(work_path: Path, entry: dict, refactors: list[dict],
-                           batch_tokens: int, stats: dict) -> tuple[list[dict], str]:
-    """Evalúa los refactors de un método; devuelve (candidatos, error_concatenado)."""
-    candidates = []
-    errors = []
-    where = dict(project=entry["project"], file=entry["rel_file"],
-                 start_line=entry["start_line"], signature=entry["signature"])
-    for r in refactors:
-        technique = r.get("technique")
-        main_code = r.get("main_method") or ""
-        new_methods = r.get("new_methods") or []
-        if technique not in entry["techniques"]:
-            errors.append(f"técnica '{technique}' no permitida")
-            log_rejected_candidate(**where, technique=str(technique),
-                                   reason=f"técnica '{technique}' no permitida")
-            continue
-        if not looks_like_java_method(main_code):
-            errors.append("salida vacía o demasiado corta")
-            log_rejected_candidate(**where, technique=technique,
-                                   reason="salida del LLM vacía o demasiado corta")
-            continue
-        cand = evaluate_candidate(work_path, entry["rel_file"], entry["base"],
-                                  entry["locate_sig"], technique, main_code,
-                                  new_methods, entry["project"], tokens=batch_tokens,
-                                  start_line=entry["start_line"])
-        if cand is not None:
-            candidates.append(cand)
-        else:
-            errors.append(ast.last_error or "no parsea o cambia la firma")
-        stats["candidates"] += 1
-    if not refactors:
-        errors.append("el LLM no devolvió ningún refactor para este método")
-    return candidates, " | ".join(dict.fromkeys(errors))
-
-
-def _retry_batch(client, work_path: Path, failed: list[tuple[int, dict, str]],
-                 batch_tokens: int, stats: dict, retries_left: int):
-    """Reintenta solo los fallidos con su error exacto; devuelve (resueltos, pendientes).
-
-    Cada elemento conserva su índice original en el lote (primer campo) para
-    poder devolver los estados alineados con las entradas del lote.
-    """
-    results = []
-    while failed and retries_left > 0:
-        retries_left -= 1
-        stats["batch_retries"] += 1
-        entries = [e for _i, e, _err in failed]
-        errors = {pos: err for pos, (_i, _e, err) in enumerate(failed)}
-        data, _usage = _batch_call(client, entries, stats, errors=errors)
-        if data is None:
-            # si el reintento falla del todo, partir y reintentar cada mitad
-            if len(entries) > 1:
-                mid = len(entries) // 2
-                r1, f1 = _retry_batch(client, work_path, failed[:mid], batch_tokens,
-                                      stats, retries_left)
-                r2, f2 = _retry_batch(client, work_path, failed[mid:], batch_tokens,
-                                      stats, retries_left)
-                return results + r1 + r2, f1 + f2
-            break
-        by_id = _group_refactors(data)
-        new_failed = []
-        for pos, (i, e, _old) in enumerate(failed):
-            cands, err = _evaluate_batch_method(work_path, e, by_id.get(pos, []),
-                                                batch_tokens, stats)
-            if cands:
-                results.append((i, e, cands))
-            else:
-                new_failed.append((i, e, err or "el LLM no devolvió ningún refactor válido"))
-        failed = new_failed
-    return results, failed
-
-
-def _stream_fallback(client, work_path: Path, entry: dict, dry_run: bool, stats: dict) -> str | None:
-    """Último recurso para un método que agotó los reintentos de batch: reintento
-    individual (modo stream), una llamada por técnica. Devuelve el estado final
-    (vía finalize_method) o None si no generó ningún candidato válido."""
-    candidates = generate_stream_candidates(client, entry["project"], work_path,
-                                            entry["rel_file"], entry["start_line"],
-                                            entry["base"],
-                                            entry["techniques"], entry["locate_sig"], stats)
-    if not candidates:
-        return None
-    return finalize_method(entry["project"], work_path, entry["rel_file"], entry["start_line"],
-                           entry["signature"], entry["locate_sig"], entry["base_cc"],
-                           entry["base_cyclo"], candidates, dry_run, stats)
-
-
-def _fallback_or_error(client, work_path: Path, entry: dict, dry_run: bool,
-                       stats: dict, reason: str) -> str:
-    """Aplica el fallback stream; si tampoco resuelve, registra llm_error (que se
-    reintentará al reanudar). Devuelve el estado final."""
-    if REFACTOR_STREAM_FALLBACK:
-        status = _stream_fallback(client, work_path, entry, dry_run, stats)
-        if status is not None:
-            return status
-    stats["llm_errors"] += 1
-    log_decision(entry["project"], entry["rel_file"], entry["start_line"], "llm_error",
-                 signature=entry["signature"], base_cc=entry["base_cc"],
-                 base_cyclo=entry["base_cyclo"], reason=f"{reason} (batch+stream)")
-    return "llm_error"
-
-
-def process_batch(client, work_path: Path, entries: list[dict], dry_run: bool,
-                  stats: dict) -> list[str]:
-    """Procesa un lote: una llamada grande + reintentos de los fallidos; luego
-    decide y aplica cada método con los criterios habituales."""
-    data, usage = _batch_call(client, entries, stats)
-
-    # Fallo total del lote (sin JSON válido): partir por la mitad y, en el caso
-    # base (un único método), intentar el fallback stream.
-    if data is None:
-        if len(entries) > 1:
-            mid = len(entries) // 2
-            return (process_batch(client, work_path, entries[:mid], dry_run, stats)
-                    + process_batch(client, work_path, entries[mid:], dry_run, stats))
-        return [_fallback_or_error(client, work_path, e, dry_run, stats,
-                                   "el batch no respondió JSON válido (incl. en solitario)")
-                for e in entries]
-
-    # Tokens de la llamada inicial del lote: cada candidato del lote los repite, así
-    # que el total real de tokens se suma desde los eventos llm_call.
-    batch_tokens = (usage or {}).get("total_tokens", 0)
-
-    # Evaluación inicial: separar métodos OK de fallidos (con su error)
-    results = []    # (índice en entries, entry, candidates)
-    failed = []     # (índice en entries, entry, error)
-    by_id = _group_refactors(data)
-    for i, e in enumerate(entries):
-        cands, err = _evaluate_batch_method(work_path, e, by_id.get(i, []),
-                                            batch_tokens, stats)
-        if cands:
-            results.append((i, e, cands))
-        else:
-            failed.append((i, e, err))
-
-    # Reintentos dirigidos con feedback del error exacto
-    fixed, still_failed = _retry_batch(client, work_path, failed, batch_tokens,
-                                       stats, REFACTOR_BATCH_RETRIES)
-    results.extend(fixed)
-
-    # Mismo orden de ejecución de siempre (primero los fallidos y luego los
-    # resueltos), pero devolviendo cada estado en la posición de su entrada.
-    statuses: dict[int, str] = {}
-    for i, e, err in still_failed:
-        statuses[i] = _fallback_or_error(client, work_path, e, dry_run, stats,
-                                         f"falló tras reintentos: {err[:200]}")
-
-    # Decidir y aplicar cada método con candidatos (mismo criterio que stream)
-    for i, e, candidates in results:
-        statuses[i] = finalize_method(e["project"], work_path, e["rel_file"],
-                                      e["start_line"], e["signature"], e["locate_sig"],
-                                      e["base_cc"], e["base_cyclo"], candidates,
-                                      dry_run, stats)
-    return [statuses[i] for i in range(len(entries))]
-
+# ---------------------------------------------------------------------------
+# Línea de comandos
+# ---------------------------------------------------------------------------
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Bucle de refactorización con LLM")
     parser.add_argument("--project", help="Proyecto concreto (carpeta en projects/)")
-    parser.add_argument("--limit", type=int, help="Máximo de métodos a procesar")
+    parser.add_argument("--limit", type=int,
+                        help="Máximo de métodos con técnica a procesar en esta ejecución (no "
+                        "cuentan los ya resueltos ni los que no tienen técnica)")
     parser.add_argument("--dry-run", action="store_true",
-                        help="No deja cambios permanentes ni commits en las copias")
+                        help="No deja cambios ni commits en las copias; lo que registra en el "
+                        "log no cuenta al reanudar ni en los resultados")
+    parser.add_argument("--run-id", type=refactor_log.check_run_id,
+                        help="Nombre de la ejecución: usa su propio log "
+                        "(data/refactor_log_<run-id>.jsonl) y sus propias copias (out/<run-id>/)")
     parser.add_argument("--fresh", action="store_true",
-                        help="Ignora la reanudación (borra el log y reprocesa todo)")
-    parser.add_argument("--log", help="Fichero de log de salida (default data/refactor_log.jsonl)")
+                        help="Empieza de cero: borra el log y vuelve a crear las copias desde "
+                        "projects/ (los refactors anteriores quedan en una rama previa/<fecha>). "
+                        "Con --project, solo esos proyectos. Con --dry-run no borra nada")
+    parser.add_argument("--force-resume", action="store_true",
+                        help="Reanuda aunque el log se generara con otra configuración")
+    parser.add_argument("--log", help="Fichero de log de salida (default data/refactor_log.jsonl "
+                        "o el de --run-id)")
     parser.add_argument("--resume", help="Fichero del que leer los métodos ya hechos para "
                         "reanudar (default: el mismo que --log)")
     parser.add_argument("--quiet", action="store_true",
                         help="Sin línea de progreso en vivo (usar en ejecuciones paralelas)")
     return parser.parse_args()
 
-
-def _prepare_workspaces(own_projects) -> dict[str, Path]:
+def prepare_workspaces(cfg: config.Config, work_dir: Path, projects: set[str] | None,
+                       fresh: bool) -> dict[str, Path]:
     """Crea/reutiliza las copias de trabajo y limpia restos de ejecuciones interrumpidas."""
-    pairs = workspace.ensure_workspace(PROJECTS_DIR, WORK_DIR, only=own_projects)
+    pairs = workspace.ensure_workspace(str(cfg.projects_dir), str(work_dir), only=projects, fresh=fresh)
     for name, path in pairs:
-        st = subprocess.run(["git", "-C", str(path), "status", "--porcelain"],
-                            capture_output=True, text=True).stdout.strip()
-        if st:
-            print(f"[limpieza] {name}: se restauran {len(st.splitlines())} archivos "
-                  f"modificados (ejecución anterior interrumpida)")
-            subprocess.run(["git", "-C", str(path), "restore", "."], check=True)
-    return {name: path for name, path in pairs}
+        leftovers = workspace.clean_leftovers(path)
+        if leftovers:
+            print(f"[limpieza] {name}: se deshacen {len(leftovers)} cambios sin commitear de la "
+                  f"copia (ejecución anterior interrumpida):\n  " + "\n  ".join(leftovers[:20])
+                  + ("\n  ..." if len(leftovers) > 20 else ""))
+    return dict(pairs)
 
 
-def load_classified_dataset(args) -> "pd.DataFrame | None":
-    """Lee el dataset clasificado y lo filtra por --project (None si no existe)."""
-    if not CLASSIFIED_DATASET.is_file():
-        print(f"ERROR: no existe el dataset clasificado {CLASSIFIED_DATASET}. "
-              f"Ejecuta main.py, data/aggregate_method_data.py y metrics_classifier.py.")
-        return None
-    dataset = pd.read_csv(CLASSIFIED_DATASET)
-    if args.project:
-        selected = set(args.project.split(","))
-        dataset = dataset[dataset["project"].isin(selected)]
-    return dataset
+def load_classified_dataset(path: Path, projects: set[str] | None) -> pd.DataFrame:
+    """Dataset clasificado, solo con los proyectos elegidos."""
+    if not path.is_file():
+        sys.exit(f"ERROR: no existe el dataset clasificado {path}. Ejecuta main.py, "
+                 f"data/aggregate_method_data.py y metrics_classifier.py.")
+    dataset = pd.read_csv(path)
+    return dataset if projects is None else dataset[dataset["project"].isin(projects)]
 
 
-def _pending_rows(project: str, df, done_keys: set, limit_left: int | None,
-                  progress: "Progress") -> tuple[list, int]:
-    """Separa las filas ya procesadas (reanudación) de las pendientes.
+def pending_rows(project: str, df: pd.DataFrame, done: set, limit_left: int | None,
+                 progress: Progress) -> tuple[list, int]:
+    """Filas pendientes de un proyecto (sin las ya resueltas al reanudar) y cupo gastado.
 
-    `limit_left` es el cupo restante de --limit (None = sin límite). Devuelve
-    (pendientes, filas consumidas), contando también las reanudadas.
+    `limit_left` es el cupo restante de --limit (None = sin límite) y solo lo gastan los
+    métodos con alguna técnica, que son los que llaman al LLM.
     """
     pending = []
-    consumed = 0
+    used = 0
     for _, row in df.iterrows():
-        if limit_left is not None and limit_left <= 0:
+        if limit_left is not None and used >= limit_left:
             break
-        key = (project, str(row["file"]), int(row["method_start_line"]))
-        if key in done_keys:
+        if (project, str(row["file"]), int(row["method_start_line"])) in done:
             progress.update("reanudado", labeled=False, resumed=True)
-        else:
-            pending.append((key, row))
-        consumed += 1
-        if limit_left is not None:
-            limit_left -= 1
-    return pending, consumed
-
-
-def _run_batch_chunk(project: str, work_path: Path, chunk: list[dict], client,
-                     dry_run: bool, done_keys: set, stats: dict, progress: "Progress") -> None:
-    """Procesa un trozo de lote y actualiza los checkpoints y el progreso."""
-    for ent, status in zip(chunk, process_batch(client, work_path, chunk, dry_run, stats)):
-        done_keys.add((project, ent["rel_file"], ent["start_line"]))
-        progress.update(status, labeled=True)
-
-
-def _process_pending_batch(project: str, work_path: Path, pending: list, client,
-                           dry_run: bool, done_keys: set, stats: dict,
-                           progress: "Progress") -> None:
-    """Modo batch: prepara las entradas, trocea por límites y procesa cada lote."""
-    entries = []
-    for key, row in pending:
-        ent, err = batch_entry(project, work_path, row)
-        if ent is None:
-            if err == "no_technique":
-                stats["skipped_no_technique"] += 1
-            elif err == "no_file":
-                stats["skipped_no_file"] += 1
-            else:
-                stats["skipped_not_found"] += 1
-            reasons = {"not_found": "método no localizado en el proyecto original o en la copia",
-                       "no_file": "archivo no existe en la copia"}
-            extra = {"reason": reasons[err]} if err in reasons else {}
-            log_decision(project, str(row["file"]), int(row["method_start_line"]), err, **extra)
-            done_keys.add(key)
-            progress.update(err, labeled=err not in ("no_file", "no_technique", "not_found"))
             continue
-        entries.append(ent)
-        # Trocear por nº de métodos y presupuesto de tokens de salida
-        # (dejamos siempre al menos 1 en `entries`)
-        if len(entries) > 1 and (
-                len(entries) > REFACTOR_BATCH_MAX_METHODS
-                or _batch_tokens(entries) > REFACTOR_BATCH_OUTPUT_BUDGET):
-            chunk, entries = entries[:-1], [entries[-1]]
-            _run_batch_chunk(project, work_path, chunk, client, dry_run,
-                             done_keys, stats, progress)
-    if entries:
-        _run_batch_chunk(project, work_path, entries, client, dry_run,
-                         done_keys, stats, progress)
-
-
-def _process_pending_stream(project: str, work_path: Path, pending: list, client,
-                            dry_run: bool, done_keys: set, stats: dict,
-                            progress: "Progress") -> None:
-    """Modo stream: una llamada LLM por técnica y método."""
-    for key, row in pending:
-        status = process_method(project, work_path, row, client, dry_run, stats)
-        done_keys.add(key)  # checkpoint en memoria ante cortes
-        progress.update(status, labeled=status not in ("no_file", "no_technique", "not_found"))
-
-
-def _maybe_baseline_tests(project: str, work_path: Path, dry_run: bool) -> dict | None:
-    """Baseline de la suite del proyecto antes de refactorizar (REFACTOR_RUN_TESTS)."""
-    if RUN_TESTS not in ("auto", "always") or dry_run:
-        return None
-    tool = detect_build_tool(work_path)
-    has_tests = (work_path / "src" / "test").exists() or (work_path / "test").exists()
-    if tool and (RUN_TESTS == "always" or has_tests):
-        print(f"[tests] baseline {project} ...")
-        return run_tests_timed(work_path)
-    return None
-
-
-def _run_after_tests(project: str, work_path: Path, baseline: dict | None) -> None:
-    """Repite la suite tras el pase del proyecto y registra los tiempos."""
-    if baseline is None:
-        return
-    after = run_tests_timed(work_path)
-    log_entry(TESTS, project=project,
-              baseline_seconds=baseline.get("wall_seconds"),
-              baseline_success=baseline.get("success"),
-              after_seconds=after.get("wall_seconds") if after else None,
-              after_success=after.get("success") if after else None)
-    print(f"[tests] {project}: baseline={baseline} after={after}")
+        pending.append(row)
+        used += bool(techniques_for(row))
+    return pending, used
 
 
 def main():
     args = parse_args()
+    cfg = config.load()
+    projects = set(args.project.split(",")) if args.project else None
+    log = run_log.RunLog(Path(args.log) if args.log else refactor_log.log_path(cfg.data_dir, args.run_id),
+                         dry_run=args.dry_run)
+    resume_path = Path(args.resume) if args.resume else log.path
+    work_dir = cfg.work_dir / args.run_id if args.run_id else cfg.work_dir
+    reset = args.fresh and not args.dry_run  # un dry-run no borra resultados
 
-    if args.log:
-        global LOG_PATH
-        LOG_PATH = Path(args.log)
-    resume_path = Path(args.resume) if args.resume else LOG_PATH
-
-    client = llm_client.LLMClient()
+    try:
+        ast.check_requirements()
+    except ast.AnalyzerError as e:
+        sys.exit(f"ERROR: {e}")
+    dataset = load_classified_dataset(cfg.classified_dataset, projects)
+    client = llm_client.LLMClient(cfg=cfg)
+    if client.missing_required_key:
+        sys.exit(f"ERROR: {client.base_url} necesita una clave y LLM_API_KEY no está definida "
+                 f"en .env")
     if not client.api_key:
-        print("ERROR: LLM_API_KEY no definida en .env")
-        return
+        print(f"[AVISO] LLM_API_KEY no está definida: las peticiones a {client.base_url} van "
+              f"sin clave (correcto con un servidor local como Ollama)")
 
     print("Config:")
-    print(f"  WORK_DIR={WORK_DIR} CC_THRESHOLD={CC_THRESHOLD} "
-          f"CYCLO_PENALTY={CYCLO_PENALTY} MAX_CYCLO_DELTA_PCT={MAX_CYCLO_DELTA_PCT} "
-          f"SEED={SEED} REFACTOR_MAX_TOKENS={REFACTOR_MAX_TOKENS} RUN_TESTS={RUN_TESTS}")
-    print(f"  MODO={REFACTOR_MODE}"
-          + (f" BATCH_MAX_TOKENS={REFACTOR_BATCH_MAX_TOKENS}" if REFACTOR_MODE == "batch" else ""))
+    print(f"  WORK_DIR={work_dir} CC_THRESHOLD={cfg.cc_threshold} "
+          f"CYCLO_PENALTY={cfg.cyclo_penalty} MAX_CYCLO_DELTA_PCT={cfg.max_cyclo_delta_pct} "
+          f"SEED={cfg.seed} REFACTOR_MAX_TOKENS={cfg.max_tokens} RUN_TESTS={cfg.run_tests}")
+    print(f"  MODO={cfg.mode}"
+          + (f" BATCH_MAX_TOKENS={cfg.batch_max_tokens}" if cfg.mode == "batch" else ""))
     print(f"  LLM: {client.base_url}  model={client.model}  "
           f"reasoning_effort={client.reasoning_effort}")
-    print(f"  LOG={LOG_PATH}")
+    print(f"  LOG={log.path}")
 
-    if args.fresh and LOG_PATH.exists():
-        LOG_PATH.unlink()
-        print("[fresh] log reiniciado")
+    header = run_log.run_config(cfg, client, args.run_id, projects, args.limit, args.dry_run)
+    if not args.dry_run and not args.force_resume:
+        conflict = run_log.resume_conflict(resume_path, header, projects, args.fresh)
+        if conflict:
+            sys.exit(f"ERROR: {conflict}")
+
+    if reset:
+        refactor_log.forget(log.path, projects)
+        print("[fresh] log reiniciado" + (f" para {args.project}" if projects else ""))
 
     # Panel de progreso en una consola aparte (si SHOW_TERMINAL=1). Los workers de
     # run_parallel se lanzan con --quiet, así que no abren su propio panel.
     if not args.quiet:
-        progress_monitor.maybe_launch_terminal(DATA_DIR, LOG_PATH)
+        progress_monitor.maybe_launch_terminal(cfg.data_dir, log.path)
 
-    own_projects = set(args.project.split(",")) if args.project else None
-    work_map = _prepare_workspaces(own_projects)
+    copies = prepare_workspaces(cfg, work_dir, projects, fresh=reset)
+    log.write(RUN_CONFIG, **header)
 
-    stats = {k: 0 for k in [
-        "skipped_no_file", "skipped_no_technique", "skipped_not_found",
-        "candidates", "no_valid_candidate", "kept_original", "kept_committed",
-        "kept_dry_run", "apply_failed", "methods_refactored", "llm_errors",
-        "batch_retries",
-    ]}
+    done = set() if args.fresh else run_log.settled_methods(resume_path)
+    if done:
+        print(f"[resume] {len(done)} métodos ya procesados; se reanudará desde ahí")
 
-    dataset = load_classified_dataset(args)
-    if dataset is None:
-        return
-
-    log_run_config(client, args)
-
-    done_keys = set() if args.fresh else load_done_keys(resume_path)
-    if done_keys:
-        print(f"[resume] {len(done_keys)} métodos ya procesados; se reanudará desde ahí")
-
-    total = len(dataset)
-    labeled_total = int((dataset[TARGETS].sum(axis=1) > 0).sum())
-    progress = Progress(total, labeled_total, quiet=args.quiet)
-
-    total_processed = 0
+    loop = Loop(cfg, client, log)
+    progress = Progress(len(dataset), int((dataset[TARGETS].sum(axis=1) > 0).sum()), quiet=args.quiet)
+    left = args.limit or None
     for project, df in dataset.groupby("project", sort=True):
-        if project not in work_map:
+        if project not in copies:
             continue
-        work_path = work_map[project]
-        test_baseline = _maybe_baseline_tests(project, work_path, args.dry_run)
         print(f"\n=== {project} ({len(df)} métodos) ===")
-
-        remaining = args.limit - total_processed if args.limit else None
-        pending, consumed = _pending_rows(project, df, done_keys, remaining, progress)
-        total_processed += consumed
-
-        if REFACTOR_MODE == "batch":
-            _process_pending_batch(project, work_path, pending, client, args.dry_run,
-                                   done_keys, stats, progress)
-        else:
-            _process_pending_stream(project, work_path, pending, client, args.dry_run,
-                                    done_keys, stats, progress)
-
-        _run_after_tests(project, work_path, test_baseline)
-
-        if args.limit and total_processed >= args.limit:
-            break
+        rows, used = pending_rows(project, df, done, left, progress)
+        loop.run_project(project, copies[project], rows, progress)
+        if left is not None:
+            left -= used
+            if left <= 0:
+                break
 
     progress.finish()
     print("\n--- Resumen ---")
-    for k, v in stats.items():
-        print(f"  {k}: {v}")
-    print(f"Log: {LOG_PATH}")
+    for name, count in sorted(loop.stats.items()):
+        print(f"  {name}: {count}")
+    print(f"Log: {log.path}")
     print("Para reanudar una ejecución interrumpida, vuelve a ejecutar el mismo comando "
           "(los métodos ya procesados se saltan).")
 

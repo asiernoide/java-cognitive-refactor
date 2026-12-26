@@ -5,39 +5,32 @@ metricas estructurales del CSV (sin leer codigo fuente).
 Uso:
     python metrics_classifier.py
 
-Entrada:  data/aggregated_method_data.csv (con columna `project`)
-Salida:   analysis/output/aggregated_method_data_metrics_labels.csv, con las
+Entrada:  DATA_DIR/aggregated_method_data.csv (con columna `project`)
+Salida:   CLASSIFIED_DATASET (por defecto
+          analysis/output/aggregated_method_data_metrics_labels.csv), con las
           recomendaciones en las 5 columnas refactor_* (1/0), que es lo que
           consume refactor_loop.py
 """
 
 import pandas as pd
-from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-OUTPUT_DIR = BASE_DIR / "analysis" / "output"
-TARGETS = [
-    "refactor_extract_method",
-    "refactor_collapse_ifs_with_and",
-    "refactor_lambda_map",
-    "refactor_lambda_filter_map",
-    "refactor_lambda_reduce",
-]
+from lib import config, label_metrics
+from lib.techniques import TARGETS
+
+
+def extract_method_conditions(row: pd.Series) -> dict[str, bool]:
+    """Condiciones de la heuristica compuesta de Extract Method y si se cumplen."""
+    return {
+        "método largo": row["loc"] >= 80 and row["statement_count"] >= 40,
+        "muchas ramas": row["branch_count"] >= 8,
+        "ifs muy anidados": row["nested_if_chains_with_else"] >= 2 or row["max_if_nesting"] >= 3,
+        "varios foreach": row["foreach_count"] >= 2 and row["statement_count"] >= 20,
+    }
 
 
 def extract_method_score(row: pd.Series) -> int:
     """Heuristica compuesta de Extract Method: nº de condiciones cumplidas (0-4)."""
-    score = 0
-    if row["loc"] >= 80 and row["statement_count"] >= 40:
-        score += 1
-    if row["branch_count"] >= 8:
-        score += 1
-    if row["nested_if_chains_with_else"] >= 2 or row["max_if_nesting"] >= 3:
-        score += 1
-    if row["foreach_count"] >= 2 and row["statement_count"] >= 20:
-        score += 1
-    return score
+    return sum(map(bool, extract_method_conditions(row).values()))
 
 
 def classify_from_metrics(row: pd.Series) -> dict[str, int]:
@@ -78,20 +71,31 @@ def classify_from_metrics(row: pd.Series) -> dict[str, int]:
         track["refactor_lambda_reduce"] = int(row["reduce_candidate_loops"])
 
     # ── Extract Method ──
-    score = extract_method_score(row)
-    if score >= 2:
+    conditions_met = extract_method_score(row)
+    if conditions_met >= 2:
         scores["refactor_extract_method"] = 2
-        track["refactor_extract_method"] = score
+        track["refactor_extract_method"] = conditions_met
 
     # ── Seleccionar top 2: puntuacion desc; empate -> mayor metrica de activacion ──
-    ordered = sorted(scores.items(), key=lambda kv: (-kv[1], -track[kv[0]]))
-    chosen = {name for name, score in ordered[:2] if score >= 2}
+    # (y si tambien empata, el orden en que se han evaluado las reglas)
+    chosen = sorted(scores, key=lambda t: (-scores[t], -track[t]))[:2]
 
     return {t: 1 if t in chosen else 0 for t in TARGETS}
 
 
+def print_comparison(reference: pd.DataFrame, preds: pd.DataFrame) -> None:
+    """P, R y F1 de las recomendaciones frente a unas etiquetas de referencia."""
+    print(f"\n{'Técnica':<24} {'Referencia':>10} {'Script':>8} {'Precisión':>10} {'Recall':>8} {'F1':>7}")
+    print("-" * 72)
+    for name, row in label_metrics.compare(reference, preds).iterrows():
+        print(f"{name:<24} {row['reference']:>10.0f} {row['predicted']:>8.0f} "
+              f"{row['precision']:>10.1%} {row['recall']:>8.1%} {row['f1']:>7.1%}")
+    print(f"\nMétodos con las 5 etiquetas iguales: {label_metrics.exact_match(reference, preds):.1f}%")
+
+
 def main() -> None:
-    df = pd.read_csv(DATA_DIR / "aggregated_method_data.csv")
+    cfg = config.load()
+    df = pd.read_csv(cfg.data_dir / "aggregated_method_data.csv")
 
     # Etiquetas de referencia (si el agregado ya las trae) para la comparativa.
     reference = df[TARGETS].copy() if all(t in df.columns for t in TARGETS) else None
@@ -101,30 +105,11 @@ def main() -> None:
     for t in TARGETS:
         df[t] = preds[t]
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    df.to_csv(OUTPUT_DIR / "aggregated_method_data_metrics_labels.csv", index=False)
-    print("CSV guardado: analysis/output/aggregated_method_data_metrics_labels.csv")
-
-    # ── Comparar con etiquetas de referencia, si el CSV de entrada las traía ──
+    cfg.classified_dataset.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(cfg.classified_dataset, index=False)
+    print(f"CSV guardado: {cfg.classified_dataset}")
     if reference is not None:
-        gt = reference.fillna(0).astype(int)
-        print(f"\n{'Label':<36} {'% acierto':>9} {'Script=1':>9} {'Metricas=1':>10} {'Recall':>7}")
-        print("-" * 75)
-        for t in TARGETS:
-            script_pos = int(gt[t].sum())
-            metric_pos = int(preds[t].sum())
-            tp = int(((gt[t] == 1) & (preds[t] == 1)).sum())
-            correct = tp + int(((gt[t] == 0) & (preds[t] == 0)).sum())
-            pct = correct / len(df) * 100
-            recall = tp / script_pos * 100 if script_pos > 0 else 0
-            print(f"{t.replace('refactor_',''):<36} {pct:>8.1f}% {script_pos:>9} {metric_pos:>10} {recall:>6.1f}%")
-
-        exact = int(((gt.values == preds.values).all(axis=1)).sum())
-        print(f"\nExact match (5/5): {exact}/{len(df)} = {exact/len(df)*100:.1f}%")
-
-        # Verificar maximo 2 labels
-        over2 = int((preds.sum(axis=1) > 2).sum())
-        print(f"Filas con >2 labels activos: {over2}")
+        print_comparison(reference, preds)
 
 
 if __name__ == "__main__":

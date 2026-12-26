@@ -16,11 +16,9 @@ import data.aggregate_method_data as aggregate
 import data.build_refactor_dataset as training
 import main as detection
 import metrics_classifier as classifier
+from lib.techniques import TARGETS
 from tests.support import (FIXTURES, JAR, TempDirTestCase, captured_output, requires_java,
                            rmtree)
-
-TARGETS = ["refactor_extract_method", "refactor_collapse_ifs_with_and", "refactor_lambda_map",
-           "refactor_lambda_filter_map", "refactor_lambda_reduce"]
 
 
 @requires_java
@@ -38,15 +36,15 @@ class DetectionPipelineTests(unittest.TestCase):
         shutil.copytree(FIXTURES / "scan_project", projects / "alpha")
         shutil.copytree(FIXTURES / "metrics_project", projects / "beta")
         (projects / "empty").mkdir()
+        broken = projects / "alpha" / "src" / "main" / "java" / "Broken.java"
+        broken.write_text("class Broken { void m( {", encoding="utf-8")
         with contextlib.ExitStack() as stack:
-            for target, name, value in [
-                (detection, "PROJECTS_DIR", str(projects)), (detection, "DATA_DIR", str(cls.data)),
-                (detection, "CC_THRESHOLD", cls.THRESHOLD), (detection.ast, "JAVA_ANALYZER_JAR", str(JAR)),
-                (aggregate, "DATA_DIR", cls.data), (classifier, "DATA_DIR", cls.data),
-                (classifier, "OUTPUT_DIR", cls.output),
-            ]:
-                stack.enter_context(mock.patch.object(target, name, value))
-            stack.enter_context(captured_output())
+            # Los tres scripts comparten la configuración: basta con las variables de entorno
+            stack.enter_context(mock.patch.dict("os.environ", {
+                "PROJECTS_DIR": str(projects), "DATA_DIR": str(cls.data),
+                "CC_THRESHOLD": str(cls.THRESHOLD),
+                "CLASSIFIED_DATASET": str(cls.output / "aggregated_method_data_metrics_labels.csv")}))
+            cls.log = stack.enter_context(captured_output())
             detection.main()
             aggregate.main()
             classifier.main()
@@ -56,6 +54,13 @@ class DetectionPipelineTests(unittest.TestCase):
         self.assertEqual(csvs, ["final_methods_dataset_alpha.csv", "final_methods_dataset_beta.csv"])
         alpha = pd.read_csv(self.data / "final_methods_dataset_alpha.csv")
         self.assertEqual(list(alpha["method_name"]), ["veryComplex"])
+
+    def test_files_that_cannot_be_analyzed_are_reported(self):
+        self.assertRegex(self.log.getvalue(), r"\d+ ficheros analizados, 1 con error")
+        self.assertIn("src/main/java/Broken.java", self.log.getvalue())
+        errors = pd.read_csv(self.data / "scan_errors.csv")
+        self.assertEqual(errors[["project", "file"]].values.tolist(),
+                         [["alpha", "src/main/java/Broken.java"]])
 
     def test_only_methods_above_the_threshold_are_kept(self):
         aggregated = pd.read_csv(self.data / "aggregated_method_data.csv")
@@ -88,7 +93,7 @@ class TrainingDatasetTests(TempDirTestCase):
         log.write_text("\n".join(json.dumps(e) for e in log_entries) + "\n", encoding="utf-8")
         out = self.tmp / "training.csv"
         argv = ["build_refactor_dataset.py", "--log", str(log), "--out", str(out)]
-        with mock.patch.object(training, "DATA_DIR", self.tmp), \
+        with mock.patch.dict("os.environ", {"DATA_DIR": str(self.tmp)}), \
                 mock.patch.object(sys, "argv", argv), captured_output():
             training.main()
         return pd.read_csv(out)
@@ -109,6 +114,14 @@ class TrainingDatasetTests(TempDirTestCase):
         labels = dataset.set_index(["file", "method_start_line"])[TARGETS].sum(axis=1).to_dict()
         self.assertEqual(labels, {("A.java", 10): 1, ("A.java", 20): 0, ("B.java", 5): 0})
         self.assertEqual(dataset.loc[0, "refactor_lambda_map"], 1)
+
+    def test_dry_runs_are_not_results(self):
+        methods = {"p": [{"file": "A.java", "method_start_line": 10},
+                         {"file": "A.java", "method_start_line": 20}]}
+        entry = {"project": "p", "file": "A.java", "technique": "refactor_lambda_map"}
+        log = [{**entry, "start_line": 10, "status": "kept_dry_run", "dry_run": True},
+               {**entry, "start_line": 20, "status": "kept", "decision": "kept(dry-run)"}]  # v1
+        self.assertEqual(int(self.build(log, methods)[TARGETS].sum().sum()), 0)
 
     def test_at_most_one_technique_per_method(self):
         methods = {"p": [{"file": "A.java", "method_start_line": 10}]}

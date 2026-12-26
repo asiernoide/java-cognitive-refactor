@@ -1,14 +1,40 @@
+"""
+Métricas AST de código Java con el analizador ast-analyzer.jar (JavaParser).
+
+analyze_method y analyze_method_by_signature devuelven None si no hay resultado (y
+avisan por stderr). El resto lanza AnalyzerError con el motivo.
+"""
+
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import pandas as pd
 
-JAVA_ANALYZER_JAR = "ast-analyzer/ast-analyzer.jar"
+from lib import config
 
-# Último error de parseo (para feedback dirigido en el reintento de lotes).
-last_error: str | None = None
+JAVA_ANALYZER_JAR = str(config.JAR_PATH)
+FILE_TIMEOUT = 120    # segundos para un fichero
+SCAN_TIMEOUT = 3600   # segundos para un proyecto entero
+
+
+class AnalyzerError(RuntimeError):
+    """El analizador no ha podido dar un resultado; el mensaje dice por qué."""
+
+
+def check_requirements() -> None:
+    """Lanza AnalyzerError si falta java o el JAR del analizador."""
+    if shutil.which("java") is None:
+        raise AnalyzerError("no se encuentra 'java' en el PATH: instala un JDK 17 o posterior")
+    if not Path(JAVA_ANALYZER_JAR).is_file():
+        raise AnalyzerError(f"no existe {JAVA_ANALYZER_JAR}: compílalo como indica el README "
+                            f"(sección «Compilación del analizador»)")
 
 
 def _first_error_line(stderr: str, max_len: int = 400) -> str:
@@ -21,74 +47,89 @@ def _first_error_line(stderr: str, max_len: int = 400) -> str:
     return stderr.strip()[:max_len]
 
 
-def _run_analyzer(args: list[str]) -> subprocess.CompletedProcess | None:
-    """Ejecuta el JAR del analizador con los argumentos dados (None si no hay java)."""
+def _run_analyzer(args: list[str], timeout: int = FILE_TIMEOUT):
+    """Ejecuta el JAR del analizador y devuelve el JSON que escribe."""
     try:
-        return subprocess.run(
-            ["java", "-jar", JAVA_ANALYZER_JAR, *args],
-            capture_output=True,
-            text=True,
-        )
+        result = subprocess.run(["java", "-jar", JAVA_ANALYZER_JAR, *args],
+                                capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
-        print("ERROR: No se encontró 'java' en el PATH o el JAR no existe.", file=sys.stderr)
-        return None
-
-
-def _analyze_file(file_path: str, anchor: str, context: str) -> dict | None:
-    """Analiza un método por ancla (línea o signatura) y devuelve sus métricas.
-
-    `context` es la descripción que aparece en los mensajes de warning, p. ej.
-    "ruta.java:10" o "ruta.java por signatura m(int)".
-    """
-    if not os.path.isfile(file_path):
-        print(f"  [WARN] Archivo no encontrado en disco: {file_path}", file=sys.stderr)
-        return None
-
-    result = _run_analyzer([file_path, anchor])
-    if result is None:
-        return None
-
-    global last_error
-    last_error = None
+        check_requirements()
+        raise AnalyzerError("no se pudo ejecutar java") from None
+    except subprocess.TimeoutExpired:
+        raise AnalyzerError(f"el analizador no ha terminado en {timeout} s") from None
     if result.returncode != 0:
-        last_error = _first_error_line(result.stderr)
-        print(f"  [WARN] Fallo al analizar {context}", file=sys.stderr)
-        print(f"  {last_error}", file=sys.stderr)
-        return None
-
+        check_requirements()  # sin JAR, java solo dice «Unable to access jarfile»
+        raise AnalyzerError(_first_error_line(result.stderr))
     try:
         return json.loads(result.stdout)
     except json.JSONDecodeError as e:
-        print(f"  [WARN] JSON inválido para {context} — {e}", file=sys.stderr)
+        raise AnalyzerError(f"JSON inválido del analizador: {e}") from None
+
+
+def _analyze_file(file_path: str, anchor: str) -> dict | list:
+    if not os.path.isfile(file_path):
+        raise AnalyzerError(f"no existe el fichero {file_path}")
+    return _run_analyzer([file_path, anchor])
+
+
+def _analyze_or_warn(file_path: str, anchor: str, context: str) -> dict | None:
+    try:
+        return _analyze_file(file_path, anchor)
+    except AnalyzerError as e:
+        print(f"  [WARN] Fallo al analizar {context}\n  {e}", file=sys.stderr)
         return None
 
 
 def analyze_method(file_path: str, line: int) -> dict | None:
     """Analiza el método en `line` y devuelve sus métricas AST, o None si falla."""
-    return _analyze_file(file_path, str(line), f"{file_path}:{line}")
+    return _analyze_or_warn(file_path, str(line), f"{file_path}:{line}")
 
 
 def analyze_method_by_signature(file_path: str, signature: str) -> dict | None:
     """Analiza el método por signatura (estable ante refactors, cuando las líneas cambian)."""
-    return _analyze_file(file_path, signature, f"{file_path} por signatura {signature}")
+    return _analyze_or_warn(file_path, signature, f"{file_path} por signatura {signature}")
 
 
-def scan_project_complex_methods(project_root: str, threshold: int = 15) -> pd.DataFrame:
-    """Detección LOCAL de métodos complejos (scan JavaParser, CC local, CC > umbral)."""
-    result = subprocess.run(
-        ["java", "-jar", JAVA_ANALYZER_JAR, "scan", project_root, str(threshold)],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        print(f"[ERROR] Fallo al escanear el proyecto {project_root}", file=sys.stderr)
-        print(result.stderr.strip(), file=sys.stderr)
-        return pd.DataFrame()
+# Métodos de los últimos ficheros analizados, por contenido: los candidatos de un método
+# comparten el mismo fichero de partida y no hace falta otra JVM para volver a medirlo.
+_methods_by_content: "OrderedDict[bytes, list[dict]]" = OrderedDict()
+_METHODS_CACHE_SIZE = 32
 
-    try:
-        data = json.loads(result.stdout)
-    except json.JSONDecodeError as e:
-        print(f"[ERROR] JSON inválido en el escaneo de {project_root}: {e}", file=sys.stderr)
-        return pd.DataFrame()
 
-    return pd.DataFrame(data)
+def analyze_all_methods(file_path: str) -> list[dict]:
+    """Métricas de todos los métodos con cuerpo de un fichero (AnalyzerError si no parsea).
+
+    No incluye los métodos de clases anónimas o locales: su complejidad ya cuenta en
+    el método que los contiene.
+    """
+    path = Path(file_path)
+    key = hashlib.sha256(path.read_bytes()).digest() if path.is_file() else None
+    if key in _methods_by_content:
+        _methods_by_content.move_to_end(key)
+        return _methods_by_content[key]
+    methods = _analyze_file(file_path, "--all")
+    _methods_by_content[key] = methods
+    while len(_methods_by_content) > _METHODS_CACHE_SIZE:
+        _methods_by_content.popitem(last=False)
+    return methods
+
+
+@dataclass
+class ScanResult:
+    """Resultado de escanear un proyecto."""
+    methods: pd.DataFrame                              # métodos con CC > umbral
+    files: int                                         # ficheros .java leídos
+    errors: list[dict] = field(default_factory=list)   # {file, message} de los no analizados
+
+
+def scan_project_complex_methods(project_root: str, threshold: int = 15) -> ScanResult:
+    """Detección local de métodos complejos (JavaParser, CC local, CC > umbral).
+
+    Los métodos de los ficheros de `errors` no están en el resultado. Lanza AnalyzerError
+    si no se puede escanear el proyecto.
+    """
+    data = _run_analyzer(["scan", project_root, str(threshold)], timeout=SCAN_TIMEOUT)
+    if not isinstance(data, dict):
+        raise AnalyzerError(f"{JAVA_ANALYZER_JAR} es de una versión anterior y no informa de "
+                            f"los errores: vuelve a compilarlo")
+    return ScanResult(pd.DataFrame(data["methods"]), data["files"], data["errors"])

@@ -5,12 +5,15 @@ y de las definiciones de docs/ast-metrics.md, no de lo que devuelva hoy el anali
 """
 
 import functools
+import shutil
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from lib import ast_analyzer as ast
 from tests.support import (FIXTURES, JAR, TempDirTestCase, analyze, captured_output, known_bug,
-                           requires_java, run_jar, scan)
+                           requires_java, run_jar, scan, scan_report)
 
 METRICS_PROJECT = FIXTURES / "metrics_project"
 COGNITIVE_JAVA = METRICS_PROJECT / "src" / "main" / "java" / "metrics" / "CognitiveCases.java"
@@ -39,6 +42,15 @@ LINE_FIELDS = {"method_start_line", "method_end_line"}
 def scan_fixture(project, threshold=-1):
     """Escaneo cacheado de un fixture de solo lectura (cada JVM cuesta ~0,5 s)."""
     return tuple(scan(project, threshold))
+
+
+def scan_modern():
+    """Todos los métodos de ModernSyntax.java, copiado a un proyecto temporal con src/main/java."""
+    with tempfile.TemporaryDirectory(prefix="tfm_modern_") as tmp:
+        sources = Path(tmp) / "src" / "main" / "java" / "modern"
+        sources.mkdir(parents=True)
+        shutil.copy(MODERN_JAVA, sources)
+        return scan(Path(tmp))
 
 
 def methods_of(project, enclosing_class, cached=True):
@@ -120,6 +132,58 @@ class StructuralMetricsTests(unittest.TestCase):
 
 
 @requires_java
+class ModernSyntaxTests(unittest.TestCase):
+    """Sintaxis de Java 12-17: records, switch con flechas, patrones y text blocks."""
+
+    # Valores contrastados con CognitiveComplexityVisitor de sonar-java 7.30.
+    COGNITIVE = {"clampedX": 1, "arrowStatement": 1, "patternMatching": 2, "textBlock": 1,
+                 "localRecord": 2}
+    # Etiquetas `case` de cada método: sentencia o expresión, y `case 1, 2` cuenta una vez.
+    CASES = {"switchExpression": 2, "groupedCases": 2, "arrowStatement": 1}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.methods = {m["method_name"]: m for m in scan_modern()}
+
+    def test_accepts_java_17_syntax(self):
+        for name, expected in self.COGNITIVE.items():
+            with self.subTest(method=name):
+                self.assertEqual(self.methods[name]["cognitive_complexity"], expected)
+
+    def test_contextual_keywords_are_still_valid_identifiers(self):
+        cases = {
+            "sealed.java": "class A { boolean sealed() { int sealed = 1; return sealed > 0; } }",
+            "permits.java": "class A { int m(int permits) { return permits; } }",
+            "record.java": "class record { int m() { return 1; } }",
+            # con sintaxis moderna en el mismo fichero
+            "mixed.java": "class A { int m(int sealed) { return switch (sealed) "
+                          "{ case 1 -> 1; default -> 0; }; } }",
+        }
+        with tempfile.TemporaryDirectory(prefix="tfm_keywords_") as tmp:
+            for name, source in cases.items():
+                with self.subTest(file=name):
+                    java = Path(tmp) / name
+                    java.write_text(source, encoding="utf-8")
+                    self.assertEqual(run_jar(java, 1).returncode, 0)
+
+    def test_case_labels_count_the_same_in_every_metric(self):
+        for name, cases in self.CASES.items():
+            with self.subTest(method=name):
+                m = self.methods[name]
+                self.assertEqual((m["switch_case_count"], m["branch_count"],
+                                  m["cyclomatic_complexity"]), (cases, cases, 1 + cases))
+
+    def test_methods_of_local_records_belong_to_the_enclosing_method(self):
+        self.assertIn("localRecord", self.methods)
+        self.assertNotIn("max", self.methods)
+
+    @known_bug(6)
+    def test_switch_expression_counts_like_a_switch(self):
+        # sonar-java (S3776) NO suma por una switch expression; ver la discusión en la issue.
+        self.assertEqual(self.methods["switchExpression"]["cognitive_complexity"], 1)
+
+
+@requires_java
 class LookupTests(TempDirTestCase):
     """Las distintas formas de pedir un método devuelven las mismas métricas."""
 
@@ -159,6 +223,20 @@ class LookupTests(TempDirTestCase):
         self.assertEqual(inner["cognitive_complexity"], 1)
         self.assertEqual(analyze(java, "Outer.m()")["cognitive_complexity"], 0)
 
+    def test_all_lists_the_methods_of_one_file(self):
+        java = self.tmp / "All.java"
+        java.write_text("class All {\n  All() { }\n  int a() { return 1; }\n  int a(int x) { return x; }\n"
+                        "  abstract static class Inner {\n    abstract void noBody();\n"
+                        "    public boolean equals(Object o) { return new Object() {\n"
+                        "      boolean same() { return true; } }.same(); }\n  }\n}\n",
+                        encoding="utf-8")
+        methods = analyze(java, "--all")
+        self.assertEqual({(m["enclosing_class"], m["method_signature"]) for m in methods},
+                         {("All", "All()"), ("All", "a()"), ("All", "a(int)"),
+                          ("All.Inner", "equals(Object)")})
+        self.assertEqual([m for m in methods if m["method_signature"] == "a(int)"],
+                         [analyze(java, "All.a(int)")])
+
     @known_bug(19)
     def test_class_prefix_matches_the_whole_class_name(self):
         java = self.tmp / "Pair.java"
@@ -180,13 +258,6 @@ class LookupTests(TempDirTestCase):
             with self.subTest(case=label):
                 self.assertEqual(run_jar(*args).returncode, code)
 
-    @known_bug(5)
-    def test_accepts_java_17_syntax(self):
-        self.assertEqual(analyze(MODERN_JAVA, "patternMatching(Object)")["cognitive_complexity"], 2)
-
-    @known_bug(6)
-    def test_switch_expression_counts_like_a_switch(self):
-        self.assertEqual(analyze(MODERN_JAVA, "switchExpression(int)")["cognitive_complexity"], 1)
 
 
 @requires_java
@@ -251,7 +322,14 @@ class ScanTests(TempDirTestCase):
         self.write_java(project / "src" / "main" / "java" / "Good.java")
         broken = project / "src" / "main" / "java" / "Broken.java"
         broken.write_text("class Broken { void m( {", encoding="utf-8")
-        self.assertEqual([m["file"] for m in scan(project)], ["src/main/java/Good.java"])
+        huge = project / "src" / "main" / "java" / "Huge.java"   # desborda la pila del parser
+        huge.write_text("class Huge { int m() { return 0" + " + 1" * 60_000 + "; } }", encoding="utf-8")
+        report = scan_report(project)
+        self.assertEqual([m["file"] for m in report["methods"]], ["src/main/java/Good.java"])
+        self.assertEqual(report["files"], 3)
+        self.assertEqual({e["file"] for e in report["errors"]},
+                         {"src/main/java/Broken.java", "src/main/java/Huge.java"})
+        self.assertTrue(all(e["message"] for e in report["errors"]))
 
     def test_missing_directory_fails(self):
         result = run_jar("scan", self.tmp / "nope")
@@ -259,7 +337,8 @@ class ScanTests(TempDirTestCase):
 
 
 class PythonWrapperTests(TempDirTestCase):
-    """lib/ast_analyzer.py: los fallos del analizador se convierten en «sin resultado»."""
+    """lib/ast_analyzer.py: los fallos del analizador se convierten en «sin resultado» o en
+    un AnalyzerError con el motivo."""
 
     def setUp(self):
         super().setUp()
@@ -283,22 +362,60 @@ class PythonWrapperTests(TempDirTestCase):
     def test_unparseable_code_gives_no_result_and_a_reason(self):
         bad = self.tmp / "Bad.java"
         bad.write_text("class Bad { void m( {", encoding="utf-8")
-        with captured_output():
+        with captured_output() as output:
             self.assertIsNone(ast.analyze_method(str(bad), 1))
-        self.assertTrue(ast.last_error)
+        self.assertIn("Parse error", output.getvalue())
+        with self.assertRaisesRegex(ast.AnalyzerError, "Parse error"):
+            ast.analyze_all_methods(str(bad))
+
+    @requires_java
+    def test_all_methods_follow_the_content_of_the_file(self):
+        java = self.tmp / "A.java"
+        java.write_text("class A { void m() {} }", encoding="utf-8")
+        names = lambda: [m["method_name"] for m in ast.analyze_all_methods(str(java))]
+        self.assertEqual(names(), ["m"])
+        with mock.patch.object(ast.subprocess, "run") as run:
+            self.assertEqual(names(), ["m"])   # mismo contenido: no arranca otra JVM
+        run.assert_not_called()
+        java.write_text("class A { void m() {} void n() {} }", encoding="utf-8")
+        self.assertEqual(names(), ["m", "n"])
+        java.write_text("class A { void m( }", encoding="utf-8")
+        with self.assertRaises(ast.AnalyzerError):
+            ast.analyze_all_methods(str(java))
 
     @requires_java
     def test_scan_returns_one_row_per_complex_method(self):
-        with captured_output():
-            frame = ast.scan_project_complex_methods(str(SCAN_PROJECT), threshold=15)
-        self.assertEqual(list(frame["method_name"]), ["veryComplex"])
-        self.assertIn("file", frame.columns)
+        result = ast.scan_project_complex_methods(str(SCAN_PROJECT), threshold=15)
+        self.assertEqual(list(result.methods["method_name"]), ["veryComplex"])
+        self.assertIn("file", result.methods.columns)
+        self.assertGreater(result.files, 0)
+        self.assertEqual(result.errors, [])
 
-    @known_bug(17)
-    def test_scan_without_java_returns_no_methods(self):
-        with mock.patch.object(ast.subprocess, "run", side_effect=FileNotFoundError), \
-                captured_output():
-            self.assertTrue(ast.scan_project_complex_methods(str(self.tmp)).empty)
+    def test_missing_requirements_have_a_clear_message(self):
+        scan_empty = lambda: ast.scan_project_complex_methods(str(self.tmp))
+        with mock.patch.dict("os.environ", {"PATH": str(self.tmp)}):
+            for call in (ast.check_requirements, scan_empty):
+                with self.assertRaisesRegex(ast.AnalyzerError, "java.*PATH"):
+                    call()
+
+    @requires_java
+    def test_missing_jar_has_a_clear_message(self):
+        with mock.patch.object(ast, "JAVA_ANALYZER_JAR", str(self.tmp / "nope.jar")):
+            for call in (ast.check_requirements, lambda: ast.scan_project_complex_methods(str(self.tmp))):
+                with self.assertRaisesRegex(ast.AnalyzerError, "nope.jar.*compílalo"):
+                    call()
+
+    def test_an_analyzer_that_hangs_is_an_error(self):
+        with mock.patch.object(ast.subprocess, "run",
+                               side_effect=ast.subprocess.TimeoutExpired("java", 1)):
+            with self.assertRaisesRegex(ast.AnalyzerError, "no ha terminado"):
+                ast.scan_project_complex_methods(str(self.tmp))
+
+    def test_a_jar_without_error_report_must_be_rebuilt(self):
+        old = ast.subprocess.CompletedProcess([], 0, stdout="[]", stderr="")
+        with mock.patch.object(ast.subprocess, "run", return_value=old):
+            with self.assertRaisesRegex(ast.AnalyzerError, "vuelve a compilarlo"):
+                ast.scan_project_complex_methods(str(self.tmp))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 package com.tfm.astanalyzer;
 
+import com.github.javaparser.ParseProblemException;
+import com.github.javaparser.ParserConfiguration;
 import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.Node;
@@ -14,6 +16,7 @@ import com.github.javaparser.ast.expr.ConditionalExpr;
 import com.github.javaparser.ast.expr.LambdaExpr;
 import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
+import com.github.javaparser.ast.expr.SwitchExpr;
 import com.github.javaparser.ast.stmt.ReturnStmt;
 import com.github.javaparser.ast.stmt.TryStmt;
 import com.github.javaparser.ast.stmt.SwitchStmt;
@@ -26,7 +29,6 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,6 +45,7 @@ import java.util.stream.Stream;
  * Uso:
  *   java -jar ast-analyzer.jar <archivo.java> <numero_linea>
  *   java -jar ast-analyzer.jar <archivo.java> <firma>
+ *   java -jar ast-analyzer.jar <archivo.java> --all
  *   java -jar ast-analyzer.jar scan <raiz_proyecto> [umbral]
  *
  * Donde:
@@ -50,6 +53,9 @@ import java.util.stream.Stream;
  *   - <firma> es "nombreMetodo(tipo1,tipo2)" (único dentro de una clase), con
  *     prefijo de clase opcional "Clase.nombreMetodo(tipo1)". Sirve para localizar
  *     métodos tras un refactor, cuando las líneas ya no son válidas.
+ *   - "--all" devuelve un JSON array con todos los métodos con cuerpo del fichero (sin
+ *     los de clases anónimas o locales, que cuentan dentro del método que los contiene).
+ *     Sirve para saber qué métodos añade un refactor comparando el antes y el después.
  *   - "scan <raiz_proyecto> [umbral]" recorre el proyecto (los archivos .java)
  *     y devuelve un JSON array con todos los métodos cuya cognitive_complexity
  *     supera el umbral (por defecto 15). Es la DETECCIÓN local de métodos
@@ -57,9 +63,37 @@ import java.util.stream.Stream;
  *
  * Salida (stdout):
  *   JSON con métricas estructurales del método encontrado (modos 1 y 2) o
- *   JSON array de métodos complejos (modo scan).
+ *   JSON con los métodos complejos y los archivos con error (modo scan).
  */
 public class ASTAnalyzer {
+
+    /**
+     * Niveles de lenguaje con los que se intenta leer un fichero, por orden.
+     *
+     * Sin fijarlo, JavaParser usa Java 11 y rechaza el fichero ENTERO si contiene un
+     * record, una switch expression, un instanceof con patrón o un text block. Los
+     * niveles anteriores a Java 17 solo sirven de respaldo: JavaParser prohíbe usar
+     * como identificador `sealed` y `permits` (desde 17) y `record` como nombre de clase
+     * (desde 16), que es código válido y aparece en proyectos reales (p. ej. Tomcat).
+     */
+    private static final List<ParserConfiguration.LanguageLevel> LANGUAGE_LEVELS = List.of(
+            ParserConfiguration.LanguageLevel.JAVA_17,
+            ParserConfiguration.LanguageLevel.JAVA_16,
+            ParserConfiguration.LanguageLevel.JAVA_11);
+
+    /** Parsea un fichero; si ningún nivel lo acepta, lanza el error del nivel más alto. */
+    static CompilationUnit parse(Path file) throws IOException {
+        ParseProblemException error = null;
+        for (ParserConfiguration.LanguageLevel level : LANGUAGE_LEVELS) {
+            StaticJavaParser.getParserConfiguration().setLanguageLevel(level);
+            try {
+                return StaticJavaParser.parse(file);
+            } catch (ParseProblemException e) {
+                if (error == null) error = e;
+            }
+        }
+        throw error;
+    }
 
     public static void main(String[] args) {
         // Modo escaneo de proyecto: detección local de métodos complejos.
@@ -81,6 +115,7 @@ public class ASTAnalyzer {
         if (args.length < 2) {
             System.err.println("Uso:");
             System.err.println("  java -jar ast-analyzer.jar <archivo.java> <linea|firma>");
+            System.err.println("  java -jar ast-analyzer.jar <archivo.java> --all");
             System.err.println("  java -jar ast-analyzer.jar scan <raiz_proyecto> [umbral]");
             System.exit(1);
         }
@@ -89,7 +124,12 @@ public class ASTAnalyzer {
         String anchor = args[1];
 
         try {
-            CompilationUnit cu = StaticJavaParser.parse(new FileInputStream(filePath));
+            CompilationUnit cu = parse(Path.of(filePath));
+
+            if (anchor.equals(ALL_METHODS)) {
+                System.out.println(new Gson().toJson(analyzeAll(cu)));
+                return;
+            }
 
             Optional<CallableDeclaration<?>> method = isInteger(anchor)
                     ? findByLine(cu, Integer.parseInt(anchor))
@@ -117,8 +157,10 @@ public class ASTAnalyzer {
     // -------------------------------------------------------------------------
 
     /**
-     * Recorre un proyecto, analiza todos sus métodos y devuelve (por stdout) un
-     * JSON array con los que superan el umbral de complejidad cognitiva.
+     * Recorre un proyecto, analiza todos sus métodos y devuelve (por stdout) un JSON
+     * con los que superan el umbral de complejidad cognitiva (`methods`), cuántos
+     * archivos se han leído (`files`) y cuáles no se han podido analizar (`errors`,
+     * con `file` y `message`): sus métodos faltan en el resultado.
      * Reemplaza la detección que antes hacía SonarQube (regla S3776).
      *
      * Las raíces de fuentes se detectan automáticamente por módulo (ver
@@ -135,6 +177,7 @@ public class ASTAnalyzer {
 
         Gson gson = new Gson();
         List<JsonObject> results = new ArrayList<>();
+        List<JsonObject> errors = new ArrayList<>();
         Set<Path> files = new LinkedHashSet<>();
 
         for (Path sourceRoot : detectSourceRoots(root)) {
@@ -145,15 +188,27 @@ public class ASTAnalyzer {
                         .filter(p -> !isTestSource(sourceRoot, p))
                         .forEach(files::add);
             } catch (IOException e) {
-                System.err.println("[WARN] Error al recorrer " + sourceRoot + ": " + e.getMessage());
+                errors.add(scanError(root, sourceRoot, e));
             }
         }
 
         for (Path file : files) {
-            scanFile(root, file, threshold, gson, results);
+            scanFile(root, file, threshold, gson, results, errors);
         }
 
-        System.out.println(gson.toJson(results));
+        JsonObject output = new JsonObject();
+        output.addProperty("files", files.size());
+        output.add("methods", gson.toJsonTree(results));
+        output.add("errors", gson.toJsonTree(errors));
+        System.out.println(gson.toJson(output));
+    }
+
+    private static JsonObject scanError(Path root, Path path, Throwable cause) {
+        String message = cause.getMessage() == null ? cause.toString() : cause.getMessage();
+        JsonObject error = new JsonObject();
+        error.addProperty("file", root.relativize(path).toString().replace('\\', '/'));
+        error.addProperty("message", message.lines().findFirst().orElse("").strip());
+        return error;
     }
 
     /**
@@ -225,9 +280,10 @@ public class ASTAnalyzer {
         return rel.getNameCount() > 1 && rel.getName(0).toString().equals("test");
     }
 
-    private static void scanFile(Path root, Path file, int threshold, Gson gson, List<JsonObject> results) {
+    private static void scanFile(Path root, Path file, int threshold, Gson gson,
+                                 List<JsonObject> results, List<JsonObject> errors) {
         try {
-            CompilationUnit cu = StaticJavaParser.parse(file.toFile());
+            CompilationUnit cu = parse(file);
             for (CallableDeclaration<?> c : collectCallables(cu)) {
                 if (getBody(c).isEmpty()) continue;
                 if (isExcludedScope(c)) continue; // método de clase anónima/local (no lo reporta S3776)
@@ -243,9 +299,23 @@ public class ASTAnalyzer {
                     results.add(obj);
                 }
             }
-        } catch (Exception e) {
-            System.err.println("[WARN] No se pudo analizar " + file + ": " + e.getMessage());
+        } catch (Exception | StackOverflowError e) { // el parser desborda la pila con expresiones enormes
+            errors.add(scanError(root, file, e));
         }
+    }
+
+    /** Ancla que pide todos los métodos del fichero en lugar de uno. */
+    private static final String ALL_METHODS = "--all";
+
+    /** Métricas de todos los métodos con cuerpo del fichero, salvo los de clases anónimas o locales. */
+    private static List<MethodMetrics> analyzeAll(CompilationUnit cu) {
+        List<MethodMetrics> methods = new ArrayList<>();
+        for (CallableDeclaration<?> c : collectCallables(cu)) {
+            if (getBody(c).isPresent() && !isExcludedScope(c)) {
+                methods.add(analyzeMethod(c));
+            }
+        }
+        return methods;
     }
 
     /** Excluye directorios de build y control de versiones (target, .git, ...). */
@@ -297,11 +367,13 @@ public class ASTAnalyzer {
             return true; // método del cuerpo de una constante de enum
         }
         // Subir hasta la declaración de tipo contenedora más próxima: si está
-        // dentro de un método (clase local) el método queda excluido.
+        // dentro de un método (clase o record local) el método queda excluido.
         Node n = parent;
         while (n != null) {
             if (n instanceof TypeDeclaration<?> td) {
-                return td.getParentNode().orElse(null) instanceof LocalClassDeclarationStmt;
+                Node container = td.getParentNode().orElse(null);
+                return container instanceof LocalClassDeclarationStmt
+                        || container instanceof LocalRecordDeclarationStmt;
             }
             if (n instanceof ObjectCreationExpr oce && oce.getAnonymousClassBody().isPresent()) {
                 return true;
@@ -613,9 +685,7 @@ public class ASTAnalyzer {
         }
 
         // switch: cada case con etiqueta cuenta como una rama
-        for (SwitchEntry entry : method.findAll(SwitchEntry.class)) {
-            if (!entry.getLabels().isEmpty()) count++;
-        }
+        count += countSwitchCases(method);
 
         // catch
         count += method.findAll(CatchClause.class).size();
@@ -792,7 +862,8 @@ public class ASTAnalyzer {
                 !body.findAll(WhileStmt.class).isEmpty()     ||
                 !body.findAll(DoStmt.class).isEmpty()        ||
                 !body.findAll(TryStmt.class).isEmpty()       ||
-                !body.findAll(SwitchStmt.class).isEmpty();
+                !body.findAll(SwitchStmt.class).isEmpty()    ||
+                !body.findAll(SwitchExpr.class).isEmpty();
 
         return !hasNestedControl;
     }
@@ -934,19 +1005,15 @@ public class ASTAnalyzer {
 
     // -------------------------------------------------------------------------
     // CONTEO DE CASE EN SWITCH
-    // Cuenta todos los case (con etiqueta) en todos los switch del método.
+    // Cuenta todos los case (sin default) de todos los switch del método, sean
+    // sentencias o expresiones. Se cuenta cada palabra `case`, no cada constante:
+    // `case 1, 2 ->` suma 1, igual que en el ComplexityVisitor de sonar-java.
+    // Es la única fuente de los case de branch_count, switch_case_count y la
+    // ciclomática, para que las tres métricas coincidan.
     // -------------------------------------------------------------------------
 
     private static int countSwitchCases(CallableDeclaration<?> method) {
-        int count = 0;
-        for (SwitchStmt sw : method.findAll(SwitchStmt.class)) {
-            for (SwitchEntry entry : sw.getEntries()) {
-                if (!entry.getLabels().isEmpty()) {
-                    count++;
-                }
-            }
-        }
-        return count;
+        return method.findAll(SwitchEntry.class, entry -> !entry.getLabels().isEmpty()).size();
     }
 
     // -------------------------------------------------------------------------

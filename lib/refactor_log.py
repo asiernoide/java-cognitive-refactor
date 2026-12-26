@@ -28,6 +28,7 @@ import argparse
 import csv
 import io
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -43,13 +44,79 @@ TESTS = "tests"
 EVENTS = (RUN_CONFIG, LLM_CALL, CANDIDATE, FILTER, DECISION, TESTS)
 
 ACCEPTED = "kept"
+ACCEPTED_DRY_RUN = "kept_dry_run"  # se habría aplicado, pero era un --dry-run
 # Estados finales de un método, en el orden en que se muestran en el resumen.
 STATUSES = ("kept", "keep_original", "no_valid_candidate", "apply_failed",
-            "llm_error", "not_found", "no_technique", "no_file")
+            "llm_error", "not_found", "no_technique", "no_file", ACCEPTED_DRY_RUN)
 
 # Eventos v1 que eran llamadas al LLM: "llm_batch" (llamada inicial de un lote
 # con sus tokens) y "batch" (error de una llamada de lote).
 _LEGACY_LLM_EVENTS = {"llm_batch": True, "batch": False}
+
+
+# ---------------------------------------------------------------------------
+# Ficheros de cada ejecución
+# ---------------------------------------------------------------------------
+
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_WORKER_SUFFIX = re.compile(r"(^|_)w\d+$")  # reservado para los logs de run_parallel
+
+
+def check_run_id(run_id: str) -> str:
+    """Valida un --run-id: se usa como nombre de fichero y de carpeta."""
+    if not _RUN_ID.fullmatch(run_id) or _WORKER_SUFFIX.search(run_id):
+        raise ValueError(f"run-id no válido: {run_id!r} (letras, números, '.', '_' y '-'; "
+                         f"no puede acabar en w<número>, que son los logs de los workers)")
+    return run_id
+
+
+def log_path(data_dir: Path, run_id: str | None = None) -> Path:
+    """Log de una ejecución: refactor_log.jsonl o refactor_log_<run-id>.jsonl."""
+    return Path(data_dir) / (f"refactor_log_{run_id}.jsonl" if run_id else "refactor_log.jsonl")
+
+
+def worker_log_path(main_log: Path, index: int) -> Path:
+    return main_log.with_name(f"{main_log.stem}_w{index}.jsonl")
+
+
+def worker_logs(main_log: Path) -> list[Path]:
+    """Logs parciales de los workers de `main_log`, sin los de otras ejecuciones."""
+    return sorted(main_log.parent.glob(f"{main_log.stem}_w[0-9]*.jsonl"))
+
+
+def forget(path: Path, projects: set[str] | None = None) -> None:
+    """Borra del log lo registrado sobre unos proyectos (None = el log entero)."""
+    if not path.exists():
+        return
+    if projects is None:
+        path.unlink()
+        return
+    kept = [e for e in read_log(path) if e.get("project") not in projects]
+    path.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in kept),
+                    encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Configuración con la que se generó un log
+# ---------------------------------------------------------------------------
+
+# Parámetros que cambian el resultado: dos ejecuciones con valores distintos no se
+# pueden mezclar en un mismo log.
+RESULT_SETTINGS = {"cyclo_penalty": "λ", "max_cyclo_delta_pct": "límite de ciclomática (%)",
+                   "seed": "semilla", "mode": "modo", "model": "modelo",
+                   "temperature": "temperatura", "reasoning_effort": "reasoning_effort"}
+
+
+def last_run_config(entries: list[dict]) -> dict | None:
+    """Cabecera de la última ejecución real (los dry-run no dejan resultados)."""
+    configs = [e for e in entries if event_of(e) == RUN_CONFIG and not is_dry_run(e)]
+    return configs[-1] if configs else None
+
+
+def config_differences(previous: dict, current: dict) -> list[str]:
+    """Parámetros que cambian el resultado y no coinciden, listos para mostrar."""
+    return [f"{label}: {previous.get(key)} en el log, {current.get(key)} ahora"
+            for key, label in RESULT_SETTINGS.items() if previous.get(key) != current.get(key)]
 
 
 # ---------------------------------------------------------------------------
@@ -87,6 +154,23 @@ def event_of(entry: dict) -> str:
     if "candidate_cc" in entry or "valid" in entry:
         return CANDIDATE
     return FILTER  # v1: aviso del límite de ciclomática, sin estado ni candidato
+
+
+def is_dry_run(entry: dict) -> bool:
+    """True si la entrada es de un --dry-run: no cambió nada en la copia de trabajo.
+
+    Los logs anteriores solo lo indicaban en `decision`, con el estado `kept`.
+    """
+    return bool(entry.get("dry_run")) or entry.get("decision") == "kept(dry-run)"
+
+
+def without_dry_runs(entries: list[dict]) -> list[dict]:
+    """Entradas de las ejecuciones reales; las de los dry-run no son resultados.
+
+    Si el log solo contiene dry-run se devuelve entero, para poder consultarlo.
+    """
+    real = [e for e in entries if not is_dry_run(e)]
+    return real if any(event_of(e) == DECISION for e in real) else entries
 
 
 def llm_call_ok(entry: dict) -> bool:
@@ -150,7 +234,9 @@ def summarize(entries: list[dict], cc_threshold: int = 15,
     `candidate_cc`) y los métodos por su última decisión. Con `reference` se
     cuenta además cuántos candidatos válidos son idénticos (misma salida y
     timestamp) a los de otro log, lo que delata logs derivados de otra ejecución.
+    Las entradas de un dry-run no cuentan si el log tiene además ejecuciones reales.
     """
+    entries = without_dry_runs(entries)
     events = Counter(event_of(e) for e in entries)
     valid = valid_candidates(entries)
     pairs = {(e.get("project"), e.get("file"), e.get("start_line"), e.get("technique"))
@@ -180,7 +266,11 @@ def summarize(entries: list[dict], cc_threshold: int = 15,
                                       if event_of(e) == CANDIDATE and e.get("valid") is not True),
         "llm_calls": len(llm),
         "llm_calls_failed": sum(1 for e in llm if not llm_call_ok(e)),
+        "llm_calls_without_tokens": sum(1 for e in llm if llm_call_ok(e) and not e.get("tokens")),
         "llm_tokens": sum(int(e.get("tokens") or 0) for e in llm),
+        **{f"llm_{kind}": sum(int(e[kind]) for e in llm if e.get(kind) is not None)
+           if any(e.get(kind) is not None for e in llm) else None
+           for kind in ("prompt_tokens", "completion_tokens")},
         "decision_rows": events[DECISION],
         "methods": len(final),
         **{f"status_{s}": statuses.get(s, 0) for s in STATUSES},
@@ -214,7 +304,10 @@ REPORT_ROWS = [
     ("invalid_candidate_rows", "Candidatos no válidos"),
     ("llm_calls", "Llamadas al LLM registradas"),
     ("llm_calls_failed", "Llamadas al LLM fallidas"),
+    ("llm_calls_without_tokens", "Llamadas correctas sin datos de tokens"),
     ("llm_tokens", "Tokens de las llamadas registradas"),
+    ("llm_prompt_tokens", "  de entrada"),
+    ("llm_completion_tokens", "  de salida"),
     ("decision_rows", "Decisiones (filas)"),
     ("methods", "Métodos con decisión"),
     *[(f"status_{s}", f"Estado final: {s}") for s in STATUSES],
@@ -228,6 +321,8 @@ REPORT_ROWS = [
 def _format(value, decimal: str) -> str:
     if value is None:
         return "—"
+    if isinstance(value, str):
+        return value
     if isinstance(value, list):  # λ de las cabeceras: tal cual, sin redondear
         return " / ".join(f"{v:g}".replace(".", decimal) for v in value)
     if isinstance(value, float):
@@ -235,43 +330,64 @@ def _format(value, decimal: str) -> str:
     return str(value)
 
 
-def report_rows(summaries: list[dict], decimal: str = ".") -> list[list[str]]:
+def report_rows(summaries: list[dict]) -> list[list]:
+    """Filas del informe: etiqueta y el valor (sin formatear) de cada log."""
     keys = set().union(*summaries) if summaries else set()
     threshold = summaries[0]["cc_threshold"] if summaries else 15
     rows = []
     for key, label in REPORT_ROWS:
         if key not in keys:
             continue
-        label = label.replace("umbral", str(threshold))
-        rows.append([label] + [_format(s.get(key), decimal) for s in summaries])
+        rows.append([label.replace("umbral", str(threshold))] + [s.get(key) for s in summaries])
     return rows
 
 
-def render(labels: list[str], summaries: list[dict], fmt: str = "text") -> str:
+def _tex(cell: str) -> str:
+    for plain, escaped in (("_", r"\_"), ("%", r"\%"), ("Σ", r"$\Sigma$"), ("Δ", r"$\Delta$"),
+                           ("≤", r"$\leq$"), ("λ", r"$\lambda$"), ("·", r"$\cdot$")):
+        cell = cell.replace(plain, escaped)
+    return cell
+
+
+def render_table(columns: list[str], rows: list[list], fmt: str = "text") -> str:
+    """Tabla de métricas (una fila por métrica, una columna por log o por λ).
+
+    `rows` = [etiqueta, valor, valor, ...]; los valores se formatean aquí: enteros tal
+    cual, reales con un decimal (coma decimal en LaTeX) y None como «—».
+    """
     if fmt == "csv":
         out = io.StringIO()
         writer = csv.writer(out, lineterminator="\n")
-        writer.writerow(["métrica", *labels])
-        writer.writerows(report_rows(summaries))
+        writer.writerow(["métrica", *columns])
+        writer.writerows([[r[0]] + [_format(v, ".") for v in r[1:]] for r in rows])
         return out.getvalue()
     if fmt == "latex":
-        def tex(cell: str) -> str:
-            for plain, escaped in (("_", r"\_"), ("%", r"\%"), ("Σ", r"$\Sigma$"),
-                                   ("Δ", r"$\Delta$"), ("≤", r"$\leq$"), ("λ", r"$\lambda$")):
-                cell = cell.replace(plain, escaped)
-            return cell
-
-        rows = [["Métrica", *labels]] + report_rows(summaries, decimal="{,}")
-        lines = [r"\begin{tabular}{l" + "r" * len(labels) + "}", r"\toprule",
-                 " & ".join(map(tex, rows[0])) + r" \\", r"\midrule"]
-        lines += [" & ".join(map(tex, r)) + r" \\" for r in rows[1:]]
+        table = [["Métrica", *columns]] + [[r[0]] + [_format(v, "{,}") for v in r[1:]]
+                                           for r in rows]
+        lines = [r"\begin{tabular}{l" + "r" * len(columns) + "}", r"\toprule",
+                 " & ".join(map(_tex, table[0])) + r" \\", r"\midrule"]
+        lines += [" & ".join(map(_tex, r)) + r" \\" for r in table[1:]]
         lines += [r"\bottomrule", r"\end{tabular}"]
         return "\n".join(lines) + "\n"
-    rows = [["", *labels]] + report_rows(summaries)
-    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    table = [["", *columns]] + [[r[0]] + [_format(v, ".") for v in r[1:]] for r in rows]
+    widths = [max(len(r[i]) for r in table) for i in range(len(table[0]))]
     return "\n".join(
         "  ".join(cell.ljust(widths[0]) if i == 0 else cell.rjust(widths[i])
-                  for i, cell in enumerate(r)) for r in rows) + "\n"
+                  for i, cell in enumerate(r)) for r in table) + "\n"
+
+
+def render(labels: list[str], summaries: list[dict], fmt: str = "text") -> str:
+    return render_table(labels, report_rows(summaries), fmt)
+
+
+def write_output(text: str, out: Path | None) -> None:
+    """Escribe en `out` o en la salida estándar (en UTF-8 también en Windows)."""
+    if out:
+        out.write_text(text, encoding="utf-8")
+        return
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.write(text)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -291,13 +407,7 @@ def main(argv: list[str] | None = None) -> None:
     logs = [read_log(p) for p in args.logs]
     reference = logs[0] if len(logs) > 1 else None
     summaries = [summarize(entries, args.cc_threshold, reference) for entries in logs]
-    text = render(labels, summaries, args.format)
-    if args.out:
-        args.out.write_text(text, encoding="utf-8")
-    else:
-        if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8")
-        sys.stdout.write(text)
+    write_output(render(labels, summaries, args.format), args.out)
 
 
 if __name__ == "__main__":
