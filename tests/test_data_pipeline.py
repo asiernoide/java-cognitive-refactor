@@ -16,11 +16,9 @@ import data.aggregate_method_data as aggregate
 import data.build_refactor_dataset as training
 import main as detection
 import metrics_classifier as classifier
+from lib.techniques import TARGETS
 from tests.support import (FIXTURES, JAR, TempDirTestCase, captured_output, requires_java,
                            rmtree)
-
-TARGETS = ["refactor_extract_method", "refactor_collapse_ifs_with_and", "refactor_lambda_map",
-           "refactor_lambda_filter_map", "refactor_lambda_reduce"]
 
 
 @requires_java

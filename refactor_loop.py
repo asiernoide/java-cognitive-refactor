@@ -40,6 +40,7 @@ from lib import ast_analyzer as ast
 from lib import candidates as cand
 from lib import build_tool, config, llm_client, progress_monitor, refactor_log, scoring, workspace
 from lib.refactor_log import CANDIDATE, DECISION, FILTER, LLM_CALL, RUN_CONFIG, TESTS
+from lib.techniques import TARGETS
 
 _cfg = config.load()
 DATA_DIR = _cfg.data_dir
@@ -60,14 +61,6 @@ REFACTOR_STREAM_FALLBACK = _cfg.stream_fallback
 # Si se superan, el JSON del modelo se trunca, así que el lote se trocea antes de llamar.
 REFACTOR_BATCH_MAX_METHODS = _cfg.batch_max_methods
 REFACTOR_BATCH_OUTPUT_BUDGET = _cfg.batch_output_budget
-
-TARGETS = [
-    "refactor_extract_method",
-    "refactor_collapse_ifs_with_and",
-    "refactor_lambda_map",
-    "refactor_lambda_filter_map",
-    "refactor_lambda_reduce",
-]
 
 # Estados terminales que NO se reintentan al reanudar; el resto (llm_error,
 # not_found, no_valid_candidate, apply_failed) sí se reintenta.
