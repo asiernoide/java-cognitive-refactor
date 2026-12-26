@@ -219,7 +219,21 @@ python validate_refactors.py --project <proyecto> [--run-id <nombre>] [--sample 
 
 Aplica los refactors aceptados sobre el código original, en una copia aparte, y dice cuáles no compilan, cuáles rompen tests y qué métodos ejecutan los tests. Detalles y limitaciones en [docs/functional-validation.md](docs/functional-validation.md).
 
-### 10. Uso directo del analizador AST
+### 10. Analizar los resultados
+
+```bash
+# Por qué no mejora un método: causas por proyecto y por técnica, métricas y ejemplos
+python -m lib.failure_analysis data/refactor_log_<run-id>.jsonl [--format text|csv|latex] [--examples 3]
+
+# Ejemplos antes/después para la memoria, en Markdown o en lstlisting de LaTeX
+python export_examples.py [--run-id <nombre>] [--project <p>] [--technique extract_method] \
+    [--per-group 2] [--max-lines 60] [--format latex] [--out ejemplos.tex]
+```
+
+- **`lib.failure_analysis`** da una causa a cada método que acaba sin refactor: sin recomendación (y si se quedó a un criterio de Extract Method), sin candidato válido (no parsea, cambia la firma, respuesta truncada, error de la API…) o se mantiene el original (ningún candidato reduce la CC, o la reduce a costa de la ciclomática). Lee logs v1 y v2.
+- **`export_examples.py`** elige por cada técnica los refactors que más reducen la CC, y por separado los problemáticos: no compilan, rompen tests, o bajan la CC pero suben la ciclomática. Los dos primeros casos salen de los informes de `validate_refactors.py`, así que conviene lanzarlo antes.
+
+### 11. Uso directo del analizador AST
 
 ```bash
 # Escaneo de un proyecto: métodos con cognitive_complexity > umbral (15 por defecto)
@@ -268,6 +282,7 @@ Los tests comprueban **comportamiento observable**, no la implementación, para 
 | `test_config.py` | `lib/config.py`: rutas y tipos, que el README y `.env.example` estén al día y que el pipeline funcione desde cualquier directorio |
 | `test_data_pipeline.py` | `main.py` → agregado → dataset clasificado, y el dataset de entrenamiento |
 | `test_classifier.py` | Las reglas de `docs/labeler-script.md` e invariantes (máximo dos técnicas, determinismo) |
+| `test_results.py` | Causas de los métodos sin refactor y ejemplos antes/después |
 | `test_validate_refactors.py` | La validación funcional con un build simulado: qué refactor rompe la compilación o los tests, muestra, cobertura y detección de Maven, Gradle y Ant |
 | `test_workspace.py`, `test_tooling.py` | Copias de trabajo, reparto en paralelo, fusión de logs y panel de progreso |
 
@@ -299,6 +314,7 @@ java-cognitive-refactor/
 ├── refactor_loop.py         # Bucle de refactorización con LLM
 ├── run_parallel.py          # Lanzador paralelo del bucle (N workers)
 ├── validate_refactors.py    # Validación funcional: compilación, tests y cobertura
+├── export_examples.py       # Ejemplos antes/después en Markdown o LaTeX
 ├── lib/                     # config.py · ast_analyzer.py · llm_client.py · workspace.py · progress_monitor.py
 │                            # candidates.py · refactor_log.py · scoring.py · lambda_rescoring.py
 ├── ast-analyzer/            # Analizador Java (Maven + JavaParser) → .jar

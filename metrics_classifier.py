@@ -25,18 +25,19 @@ TARGETS = [
 ]
 
 
+def extract_method_conditions(row: pd.Series) -> dict[str, bool]:
+    """Condiciones de la heuristica compuesta de Extract Method y si se cumplen."""
+    return {
+        "método largo": row["loc"] >= 80 and row["statement_count"] >= 40,
+        "muchas ramas": row["branch_count"] >= 8,
+        "ifs muy anidados": row["nested_if_chains_with_else"] >= 2 or row["max_if_nesting"] >= 3,
+        "varios foreach": row["foreach_count"] >= 2 and row["statement_count"] >= 20,
+    }
+
+
 def extract_method_score(row: pd.Series) -> int:
     """Heuristica compuesta de Extract Method: nº de condiciones cumplidas (0-4)."""
-    score = 0
-    if row["loc"] >= 80 and row["statement_count"] >= 40:
-        score += 1
-    if row["branch_count"] >= 8:
-        score += 1
-    if row["nested_if_chains_with_else"] >= 2 or row["max_if_nesting"] >= 3:
-        score += 1
-    if row["foreach_count"] >= 2 and row["statement_count"] >= 20:
-        score += 1
-    return score
+    return sum(map(bool, extract_method_conditions(row).values()))
 
 
 def classify_from_metrics(row: pd.Series) -> dict[str, int]:
