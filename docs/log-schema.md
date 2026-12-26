@@ -38,8 +38,8 @@ El coste en tokens de una ejecución es la **suma de `tokens` de los `llm_call`*
 
 Un candidato es una propuesta del LLM para un método con una técnica. Puede ser:
 
-- **válido** (`valid: true`): se aplicó sobre la copia, el método sigue parseando con la misma firma y se midió. Lleva `technique`, `base_cc`, `base_cyclo`, `candidate_cc`, `candidate_cyclo`, `candidate_loc`, `candidate_invocations`, `main_cc`/`extracted_cc` y `main_cyclo`/`extracted_cyclo` (en Extract Method la complejidad del candidato es la suma del método principal y los extraídos), `score` (S = ΔCC − λ·max(0, ΔCyclo)), `tokens` y `kept`.
-- **no válido** (`valid: false`): no se pudo medir. Lleva `technique` y `reason` (no parsea, cambia la firma, salida vacía, técnica no permitida o no se pudo insertar en el fichero).
+- **válido** (`valid: true`): se aplicó sobre la copia, el método sigue parseando con la misma firma y se midió. Lleva `technique`, `base_cc`, `base_cyclo`, `candidate_cc`, `candidate_cyclo`, `candidate_loc`, `candidate_invocations`, `main_cc`/`extracted_cc` y `main_cyclo`/`extracted_cyclo` (la complejidad del candidato es la suma del método principal y de los métodos nuevos que añade, con cualquier técnica), `new_method_count` (cuántos añade), `score` (S = ΔCC − λ·max(0, ΔCyclo)), `tokens` y `kept`.
+- **no válido** (`valid: false`): no se pudo medir. Lleva `technique` y `reason`: salida vacía, técnica no permitida, no parsea (con el error del parser), cambia la firma, elimina otros métodos del fichero, añade un método que ya existía o que no se puede medir, o no se pudo insertar en el fichero.
 
 `kept` es `true` **solo** en el candidato que se aplicó al método; si el método se queda como estaba, ningún candidato lo tiene.
 
@@ -99,6 +99,7 @@ python -m lib.refactor_log data/refactor_log_lambda_0.jsonl data/refactor_log_la
 
 Diferencias que afectan a los recuentos de un log v1:
 
+- `extracted_cc` y `extracted_cyclo` solo se medían en Extract Method, y un método extraído que no se podía medir contaba como 0. Con las demás técnicas, un candidato que añadía métodos podía parecer mejor de lo que era.
 - La decisión `kept` repite `technique` y `candidate_cc` del candidato elegido: **contar las líneas con `candidate_cc` suma candidatos válidos y decisiones `kept`**.
 - `kept: true` marca el mejor candidato por score aunque no se aplique (también cuando el método queda `keep_original`).
 - Los candidatos no válidos no llevan `start_line`, y en modo stream un error del LLM se registra como candidato no válido.
