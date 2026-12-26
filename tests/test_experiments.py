@@ -7,7 +7,7 @@ from unittest import mock
 import pandas as pd
 
 import sample_methods
-from lib import dataset, run_variability
+from lib import dataset, run_variability, strategy_comparison
 from lib.techniques import TARGETS
 from tests.support import TempDirTestCase, captured_output, requires_git, requires_java
 from tests.test_refactor_loop import MAP, REL_FILE, PROJECT, HarnessMixin, stream_version
@@ -130,6 +130,61 @@ class VariabilityTests(unittest.TestCase):
         self.assertEqual([row[:4] for row in rows], [
             ["Métodos en todas", 2, 2, 2], ["Aceptados", 2, 2, 1], ["Σ ΔCC", 15, 17, 5],
             ["Con CC ≤ 15 al final", 2, 2, 1]])
+
+
+class StrategyComparisonTests(unittest.TestCase):
+    @staticmethod
+    def log(strategy, *methods):
+        entries = [{"event": "run_config", "strategy": strategy}]
+        for line, (technique, final_cc, extra) in enumerate(methods):
+            where = {"project": "p", "file": "A.java", "start_line": line, "technique": technique}
+            entries += [{"event": "llm_call", "ok": True, "prompt_tokens": 60, "completion_tokens": 40,
+                         "tokens": 100},
+                        {"event": "candidate", **where, "valid": True},
+                        {"event": "decision", **where, "base_cc": 20, "base_cyclo": 10, **extra,
+                         **({"status": "keep_original"} if final_cc is None else
+                            {"status": "kept", "chosen_cc": final_cc, "chosen_cyclo": 12})}]
+        return entries
+
+    def test_both_strategies_on_the_same_methods(self):
+        reference = self.log("recommended", (EXTRACT, 10, {}), (MAP, 18, {}), (EXTRACT, None, {}))
+        baseline = self.log("baseline",
+                            ("alternative_1", 15, {"declared_technique": "Extract Method, guard clauses",
+                                                   "recommended": [EXTRACT]}),
+                            ("alternative_1", None, {"recommended": [MAP]}),
+                            ("alternative_1", 16, {"declared_technique": "Replace switch with map lookup",
+                                                   "recommended": [EXTRACT]}))
+        columns, rows = strategy_comparison.comparison_table(["rec", "libre"], [reference, baseline])
+        table = {row[0]: row[1:] for row in rows}
+        self.assertEqual(columns, ["rec", "libre"])
+        self.assertEqual(table["Estrategia"], ["recommended", "baseline"])
+        self.assertEqual(table["Aceptados"], [2, 2])
+        self.assertEqual(table["Σ ΔCC"], [12, 9])
+        self.assertEqual(table["CC media final"], [16.0, 17.0])
+        self.assertEqual(table["Ciclomática media final"], [34 / 3, 34 / 3])
+        self.assertEqual(table["Con CC ≤ 15 al final"], [1, 1])
+        self.assertEqual(table["Métodos con más ΔCC que rec"], [0, 1])
+        self.assertEqual(table["Métodos con menos ΔCC que rec"], [0, 2])
+        self.assertEqual(table["Tokens totales (log entero)"], [300, 300])
+        self.assertEqual(table["Tokens por punto de CC reducido"], [25.0, 300 / 9])
+        self.assertEqual(table["Usan Extract Method"], [1, 1])
+        self.assertEqual(table["Usan Guard clauses"], [0, 1])
+        self.assertEqual(table["Usan Otra"], [0, 1])
+        self.assertEqual(table["Usan alguna técnica recomendada (% de aceptados)"], [100.0, 50.0])
+
+    def test_declared_techniques(self):
+        collapse, filter_map, reduce = TARGETS[1], TARGETS[3], TARGETS[4]
+        for text, expected in {
+            "Extract Method": {EXTRACT}, "extracted private helper methods": {EXTRACT},
+            "Collapse nested ifs": {collapse}, "merge conditionals with &&": {collapse},
+            "Combine nested if conditions, Extract Method": {collapse, EXTRACT},
+            "Stream filter/map": {filter_map}, "stream().filter().map()": {filter_map},
+            "Replace loop with stream map": {MAP}, "Stream reduction": {reduce},
+            "Replace loop with streams": {"Streams"}, "Guard Clauses to reduce nesting": {"Guard clauses"},
+            "Early return": {"Guard clauses"}, "Replace switch with map lookup": {"Otra"}, "Switch expression": {"Otra"}, "": {"Otra"},
+        }.items():
+            with self.subTest(text=text):
+                self.assertEqual(strategy_comparison.declared_techniques(text), expected)
 
 
 if __name__ == "__main__":

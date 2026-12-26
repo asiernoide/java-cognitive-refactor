@@ -21,9 +21,9 @@ Desde el esquema **v2** cada entrada declara qué es (`event`) y con qué versi�
 
 Primera línea que escribe cada ejecución (también cada worker de `run_parallel.py`). Guarda lo necesario para saber cómo se generó el log:
 
-`run_id`, `cyclo_penalty` (λ), `max_cyclo_delta_pct`, `cc_threshold`, `seed`, `mode` (`stream`/`batch`), `model`, `base_url`, `temperature`, `reasoning_effort`, `max_tokens`, `llm_concurrency` (peticiones simultáneas), `retries` (reintentos de cada técnica), `batch_max_tokens`, `batch_max_methods` y `stream_fallback` (solo en batch), `projects`, `methods_file` (nombre de la lista de métodos), `limit`, `dry_run`, `git_commit` y `git_dirty` (commit del bucle y si tenía cambios sin commitear).
+`run_id`, `cyclo_penalty` (λ), `max_cyclo_delta_pct`, `cc_threshold`, `seed`, `strategy` (`recommended`/`baseline`), `mode` (`stream`/`batch`), `model`, `base_url`, `temperature`, `reasoning_effort`, `max_tokens`, `llm_concurrency` (peticiones simultáneas), `retries` (reintentos de cada técnica), `batch_max_tokens`, `batch_max_methods` y `stream_fallback` (solo en batch), `projects`, `methods_file` (nombre de la lista de métodos), `limit`, `dry_run`, `git_commit` y `git_dirty` (commit del bucle y si tenía cambios sin commitear).
 
-Al reanudar, el bucle compara su configuración con la última cabecera del log. Si cambia λ, `max_cyclo_delta_pct`, la semilla, el modo, el modelo, la temperatura o `reasoning_effort`, se detiene (salvo con `--force-resume`). Si solo cambia el commit, avisa. Las cabeceras de un `--dry-run` no cuentan.
+Al reanudar, el bucle compara su configuración con la última cabecera del log. Si cambia λ, `max_cyclo_delta_pct`, la semilla, la estrategia, el modo, el modelo, la temperatura o `reasoning_effort`, se detiene (salvo con `--force-resume`). Si solo cambia el commit, avisa. Las cabeceras de un `--dry-run` no cuentan.
 
 ### `llm_call`: una petición al LLM
 
@@ -62,6 +62,8 @@ Un candidato puede ser:
 - **no válido** (`valid: false`): no se pudo medir. Lleva `technique` y `reason`: salida vacía, técnica no permitida, técnica pedida en un lote que no viene en la respuesta, no parsea (con el error del parser), cambia la firma, elimina otros métodos del fichero, añade un método que ya existía o que no se puede medir, o no se pudo insertar en el fichero.
 
 `kept` es `true` **solo** en el candidato que se aplicó al método; si el método se queda como estaba, ningún candidato lo tiene.
+
+Con `REFACTOR_STRATEGY=baseline`, `technique` es `alternative_1`, `alternative_2`…, y `declared_technique` es la descripción que da el LLM de lo que ha hecho. La decisión lleva además `recommended`: las técnicas que recomendaba el clasificador.
 
 ### `filter`: candidatos descartados por el límite de ciclomática
 

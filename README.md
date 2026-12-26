@@ -60,6 +60,7 @@ Con otro proveedor cambia también `LLM_BASE_URL` y `LLM_MODEL`, y deja `LLM_REA
 | `REFACTOR_MAX_CYCLO_DELTA_PCT` | `0` | Aumento máximo de ciclomática de un candidato, en % (0 = sin límite) |
 | `REFACTOR_SEED` | `42` | Semilla de los desempates |
 | `REFACTOR_MODE` | `batch` | `batch` (varios métodos por petición) o `stream` (una petición por método y técnica) |
+| `REFACTOR_STRATEGY` | `recommended` | `recommended` (el LLM aplica las técnicas recomendadas) o `baseline` (elige él cómo refactorizar, con el mismo número de candidatos) |
 | `REFACTOR_LLM_CONCURRENCY` | `1` | Peticiones simultáneas al LLM dentro de un proyecto (con `run_parallel.py`, por worker) |
 | `REFACTOR_MAX_TOKENS` | `300000` | Límite de tokens de salida de una petición individual |
 | `REFACTOR_STREAM_TIMEOUT` | `1800` | Segundos máximos de una petición individual |
@@ -142,7 +143,7 @@ python refactor_loop.py [--project <proyecto>] [--limit N] [--dry-run] [--run-id
 
 Lee el dataset clasificado (`analysis/output/aggregated_method_data_metrics_labels.csv`), crea (o reutiliza) las copias de trabajo en `WORK_DIR` y procesa cada método con `refactor_*` = 1. Cada copia contiene **el mismo código que escaneó `main.py`**: el historial del proyecto y, si tenía cambios sin commitear, un commit adicional con ellos. Cada refactor aceptado es un commit que solo toca el fichero del método. Los métodos se localizan por **signatura** (`nombre + tipos de parámetros`, única dentro de una clase) porque tras editar un archivo las líneas cambian. Cada ejecución, llamada al LLM, candidato (válido o no) y decisión se registra en `data/refactor_log.jsonl` como un evento con su tipo (esquema en [docs/log-schema.md](docs/log-schema.md)).
 
-- **Reanudación:** al repetir el mismo comando se saltan los métodos ya resueltos. Si el log se generó con otra configuración (λ, límite de ciclomática, modelo, temperatura, razonamiento, modo o semilla), el bucle se detiene y dice qué ha cambiado, para no mezclar experimentos. `--force-resume` continúa de todos modos.
+- **Reanudación:** al repetir el mismo comando se saltan los métodos ya resueltos. Si el log se generó con otra configuración (λ, límite de ciclomática, modelo, temperatura, razonamiento, estrategia, modo o semilla), el bucle se detiene y dice qué ha cambiado, para no mezclar experimentos. `--force-resume` continúa de todos modos.
 - **`--run-id <nombre>`:** ejecución independiente, con su propio log (`data/refactor_log_<nombre>.jsonl`) y sus propias copias de trabajo (`out/<nombre>/`). Es la forma recomendada de lanzar un experimento.
 - **`--fresh`:** empieza de cero. Borra el log y vuelve a crear las copias desde `projects/`, así que todas las ejecuciones parten del mismo código. Los refactors anteriores no se pierden: quedan en una rama `previa/<fecha>` de cada copia. Con `--project` solo afecta a esos proyectos.
 - **`--limit N`:** procesa como máximo N métodos **con técnica y pendientes**, que son los que llaman al LLM. Los ya resueltos y los que no tienen técnica no cuentan. En `run_parallel.py` el límite es por worker.
@@ -265,7 +266,16 @@ python -m lib.run_variability data/refactor_log_rep_1.jsonl data/refactor_log_re
 - **`--methods-file`** (también en `run_parallel.py`) acepta cualquier CSV con las columnas `project`, `file` y `method_start_line`. Si algún método no está en el dataset, la ejecución no empieza: con un dataset regenerado, la muestra podría apuntar a otros métodos.
 - **`lib.run_variability`** da los resultados de cada ejecución, con media y desviación típica, y compara cada par de ejecuciones método a método: misma decisión, misma técnica, mismos candidatos válidos y mismo ΔCC. Separa los pares con la misma configuración de los que cambian algo (modelo, proveedor, λ, modo…), según la cabecera de cada log.
 
-### 13. Uso directo del analizador AST
+### 13. Comparar con un baseline sin técnicas recomendadas
+
+```bash
+REFACTOR_STRATEGY=baseline python refactor_loop.py --run-id baseline
+python -m lib.strategy_comparison data/refactor_log_<referencia>.jsonl data/refactor_log_baseline.jsonl
+```
+
+Con `REFACTOR_STRATEGY=baseline` el LLM decide cómo reducir la CC de los mismos métodos y con el mismo número de candidatos. La tabla compara las técnicas usadas, la CC y la ciclomática finales, los métodos con CC ≤ 15 y el coste. Detalles y limitaciones en [docs/refactoring-strategies.md](docs/refactoring-strategies.md).
+
+### 14. Uso directo del analizador AST
 
 ```bash
 # Escaneo de un proyecto: métodos con cognitive_complexity > umbral (15 por defecto)
@@ -366,13 +376,13 @@ java-cognitive-refactor/
 │   ├── progress.py · progress_monitor.py        # progreso en consola
 │   ├── build_tool.py · coverage.py              # validación funcional
 │   ├── dataset.py                               # leer el dataset clasificado o parte de él
-│   └── lambda_rescoring.py · failure_analysis.py · label_metrics.py · run_variability.py   # análisis
+│   └── lambda_rescoring.py · failure_analysis.py · label_metrics.py · run_variability.py · strategy_comparison.py   # análisis
 ├── ast-analyzer/            # Analizador Java (Maven + JavaParser) → .jar
 ├── data/                    # Scripts de agregación/dataset y salidas (CSV, logs)
 ├── analysis/                # (no versionado) dataset clasificado (output/) y análisis locales
 ├── Graficas/                # Figuras de la memoria (PDF y PNG)
 ├── tests/                   # Tests (unittest) + fixtures Java; CI en .github/workflows/
-├── docs/                    # ast-metrics.md · labeler-script.md · log-schema.md · lambda-rescoring.md · images/
+├── docs/                    # ast-metrics.md · labeler-script.md · log-schema.md · lambda-rescoring.md · refactoring-strategies.md · images/
 ├── projects/                # (no versionado) proyectos Java a analizar
 ├── out/                     # (no versionado) copias de trabajo del refactor
 ├── CHANGELOG.md             # Versiones del sistema y qué cambia entre ellas
@@ -388,4 +398,5 @@ java-cognitive-refactor/
 - [docs/labeler-script.md](docs/labeler-script.md) — reglas de activación y priorización del clasificador.
 - [docs/log-schema.md](docs/log-schema.md) — eventos del log del bucle, cómo contarlos y diferencias con los logs v1.
 - [docs/functional-validation.md](docs/functional-validation.md) — cómo se comprueba que los refactors compilan y conservan el comportamiento, y sus limitaciones.
+- [docs/refactoring-strategies.md](docs/refactoring-strategies.md) — qué se pide al LLM en cada estrategia y cómo compararlas.
 - [docs/lambda-rescoring.md](docs/lambda-rescoring.md) — comparación de λ sobre un mismo conjunto de candidatos y bases fijas.

@@ -42,7 +42,7 @@ from lib.generation import BatchCalls, Method, Request, SingleCalls
 from lib.java_source import JavaFile
 from lib.progress import Progress
 from lib.refactor_log import CANDIDATE, FILTER, RUN_CONFIG, TESTS
-from lib.techniques import TARGETS
+from lib.techniques import TARGETS, alternatives, is_alternative
 
 
 class NotPrepared(Exception):
@@ -82,9 +82,11 @@ def prepare(cfg: config.Config, project: str, work_path: Path, row) -> Method:
     full_path = work_path / rel_file
     if not full_path.is_file():
         raise NotPrepared("no_file", "archivo no existe en la copia")
-    techniques = techniques_for(row)
-    if not techniques:
+    recommended = techniques_for(row)
+    if not recommended:
         raise NotPrepared("no_technique")
+    # El baseline trabaja con los mismos métodos y el mismo número de candidatos
+    techniques = alternatives(len(recommended)) if cfg.strategy == "baseline" else recommended
 
     original_path = cfg.projects_dir / project / rel_file
     original = ast.analyze_method(str(original_path), start_line)
@@ -104,7 +106,7 @@ def prepare(cfg: config.Config, project: str, work_path: Path, row) -> Method:
         print(f"[AVISO] {full_path}: {signature} no es igual que en {original_path}; se "
               f"refactoriza la versión de la copia. Usa --fresh o --run-id para partir de "
               f"copias nuevas.")
-    return Method(project, work_path, rel_file, start_line, techniques, base, file)
+    return Method(project, work_path, rel_file, start_line, techniques, recommended, base, file)
 
 
 # ---------------------------------------------------------------------------
@@ -168,7 +170,8 @@ class Loop:
         ningún candidato válido."""
         method, errors, solved = outcome.method, {}, set()
         for p in proposals:
-            entry = {**method.where, "technique": p.technique, "origin": p.origin}
+            declared = {} if p.declared is None else {"declared_technique": p.declared}
+            entry = {**method.where, "technique": p.technique, **declared, "origin": p.origin}
             if p.technique not in request.techniques:
                 self.log.rejected(**entry, reason=f"técnica '{p.technique}' no permitida")
                 continue
@@ -182,7 +185,7 @@ class Loop:
                 continue
             solved.add(p.technique)
             outcome.candidates.append({"technique": p.technique, "origin": p.origin,
-                                       "tokens": p.tokens, "code": p.main_method,
+                                       "declared": declared, "tokens": p.tokens, "code": p.main_method,
                                        "new_methods": p.new_methods, **measured})
         for technique in request.techniques:
             if technique not in solved | errors.keys() | unanswered.keys():
@@ -196,6 +199,8 @@ class Loop:
         """Elige el mejor candidato por score, lo aplica si compensa y registra la decisión."""
         method = outcome.method
         status, fields = self._choose(outcome)
+        if self.cfg.strategy == "baseline":
+            fields["recommended"] = list(method.recommended)
         self.log.decision(**method.where, status=status, base_cc=method.cc,
                           base_cyclo=method.cyclo, **fields)
         self._count(status)
@@ -218,8 +223,8 @@ class Loop:
                 valid.append(c)
             except InvalidCandidate as e:
                 outcome.failed[c["technique"]] = str(e)
-                self.log.rejected(**method.where, technique=c["technique"], origin=c["origin"],
-                                  reason=f"tras refactorizar otro método del fichero: {e}")
+                self.log.rejected(**method.where, technique=c["technique"], **c["declared"],
+                                  origin=c["origin"], reason=f"tras refactorizar otro método del fichero: {e}")
         outcome.candidates = valid
 
     def _choose(self, outcome: Outcome) -> tuple[str, dict]:
@@ -256,7 +261,7 @@ class Loop:
         dry_run = self.log.dry_run
         return refactor_log.ACCEPTED_DRY_RUN if dry_run else refactor_log.ACCEPTED, {
             "decision": "kept(dry-run)" if dry_run else "kept+commit",
-            "technique": best["technique"], "chosen_cc": best["cc"], "chosen_cyclo": best["cyclo"],
+            "technique": best["technique"], **best["declared"], "chosen_cc": best["cc"], "chosen_cyclo": best["cyclo"],
             "chosen_loc": best["loc"], "chosen_invocations": best["invocations"], "score": score}
 
     def _within_cyclo_limit(self, method: Method, found: list[dict]) -> list[dict]:
@@ -277,7 +282,8 @@ class Loop:
         aplica al método (en ninguno si el método se queda como estaba)."""
         for c in found:
             tokens = {"tokens": c["tokens"]} if c["tokens"] is not None else {}
-            self.log.write(CANDIDATE, **method.where, technique=c["technique"], origin=c["origin"],
+            self.log.write(CANDIDATE, **method.where, technique=c["technique"], **c["declared"],
+                           origin=c["origin"],
                            base_cc=method.cc, base_cyclo=method.cyclo,
                            candidate_cc=c["cc"], candidate_cyclo=c["cyclo"],
                            candidate_loc=c["loc"], candidate_invocations=c["invocations"],
@@ -296,9 +302,11 @@ class Loop:
             return False
         if not self.log.dry_run:
             changed.write(full_path)
+            name = "baseline" if is_alternative(best["technique"]) \
+                else best["technique"].removeprefix("refactor_")
             workspace.git_commit(
                 method.work_path,
-                f"refactor: {best['technique'].removeprefix('refactor_')} CC {method.cc}->{best['cc']} "
+                f"refactor: {name} CC {method.cc}->{best['cc']} "
                 f"{method.file} {method.base['method_signature']}", method.file)
         return True
 
@@ -478,7 +486,7 @@ def main():
     print(f"  WORK_DIR={work_dir} CC_THRESHOLD={cfg.cc_threshold} "
           f"CYCLO_PENALTY={cfg.cyclo_penalty} MAX_CYCLO_DELTA_PCT={cfg.max_cyclo_delta_pct} "
           f"SEED={cfg.seed} REFACTOR_MAX_TOKENS={cfg.max_tokens} RUN_TESTS={cfg.run_tests}")
-    print(f"  MODO={cfg.mode} LLM_CONCURRENCY={cfg.llm_concurrency}"
+    print(f"  ESTRATEGIA={cfg.strategy} MODO={cfg.mode} LLM_CONCURRENCY={cfg.llm_concurrency}"
           + (f" BATCH_MAX_TOKENS={cfg.batch_max_tokens}" if cfg.mode == "batch" else ""))
     print(f"  LLM: {client.base_url}  model={client.model}  "
           f"reasoning_effort={client.reasoning_effort}")

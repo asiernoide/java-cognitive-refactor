@@ -17,6 +17,7 @@ from lib.java_source import JavaFile, clean_code
 from lib.llm_client import LLMError
 from lib.refactor_log import LLM_CALL
 from lib.run_log import RunLog
+from lib.techniques import is_alternative
 
 # Veces que se hace una petición si el fallo es pasajero (el cliente ya reintenta por su
 # cuenta los errores HTTP; esto cubre además las respuestas que no traen el JSON pedido).
@@ -30,7 +31,8 @@ class Method:
     work_path: Path
     file: str
     start_line: int        # en el proyecto original: identifica el método en el log
-    techniques: tuple[str, ...]
+    techniques: tuple[str, ...]   # lo que se pide al LLM: técnicas o alternativas (baseline)
+    recommended: tuple[str, ...]  # técnicas recomendadas
     base: dict             # métricas y firma en la copia
     original: JavaFile     # el fichero de la copia antes de este pase
 
@@ -70,6 +72,7 @@ class Proposal:
     new_methods: list[str]
     origin: str                 # petición que lo generó (ver docs/log-schema.md)
     tokens: int | None = None   # solo si la petición generó este refactor y nada más
+    declared: str | None = None  # baseline: técnica que el LLM dice haber usado
 
 
 @dataclass
@@ -109,6 +112,11 @@ def _ask(log: RunLog, where: dict, call):
             return answer, tokens["tokens"]
 
 
+def _declared(answer: dict, technique: str) -> str | None:
+    """Técnica que el LLM dice haber usado en una alternativa del baseline."""
+    return str(answer.get("technique") or "") if is_alternative(technique) else None
+
+
 class SingleCalls:
     """Una petición por método y técnica (REFACTOR_MODE=stream)."""
 
@@ -133,7 +141,8 @@ class SingleCalls:
         method, retry = request.method, request.errors is not None
         messages = prompts.single_messages(technique, method.base["method_signature"], method.source,
                                            (request.errors or {}).get(technique))
-        chat = self.client.chat_json if technique == "refactor_extract_method" else self.client.chat
+        as_json = technique == "refactor_extract_method" or is_alternative(technique)
+        chat = self.client.chat_json if as_json else self.client.chat
         answer, tokens = _ask(
             self.log, {**method.where, "technique": technique, "mode": "stream", "retry": retry},
             lambda: chat(messages, max_tokens=self.cfg.max_tokens, timeout=self.cfg.stream_timeout,
@@ -141,7 +150,7 @@ class SingleCalls:
         origin = "stream_retry" if retry else self.origin
         if isinstance(answer, dict):
             return Proposal(technique, answer.get("main_method") or "", answer.get("new_methods") or [],
-                            origin, tokens)
+                            origin, tokens, _declared(answer, technique))
         return Proposal(technique, clean_code(answer), [], origin, tokens)
 
 
@@ -159,10 +168,12 @@ class BatchCalls:
 
     def generate(self, requests: list[Request]) -> Answers:
         retry = requests[0].errors is not None
+        baseline = is_alternative(requests[0].techniques[0])
         methods = []
         for i, r in enumerate(requests):
             methods.append({"id": i, "signature": r.method.base["method_signature"],
-                            "techniques": list(r.techniques), "source": r.method.source})
+                            "alternatives" if baseline else "techniques": list(r.techniques),
+                            "source": r.method.source})
             if retry:
                 methods[-1]["errors"] = r.errors
         # Tiempo total según el tamaño de la salida: un Extract Method grande puede pasar de
@@ -184,9 +195,10 @@ class BatchCalls:
         origin = "batch_retry" if retry else "batch"
         for r in data.get("refactors") or []:
             if isinstance(r, dict) and r.get("id") in range(len(requests)):
+                technique = str(r.get("alternative" if baseline else "technique"))
                 answers.proposals.setdefault(r["id"], []).append(
-                    Proposal(str(r.get("technique")), r.get("main_method") or "",
-                             r.get("new_methods") or [], origin))
+                    Proposal(technique, r.get("main_method") or "", r.get("new_methods") or [],
+                             origin, declared=_declared(r, technique)))
         return answers
 
     def _split(self, requests: list[Request]) -> Answers:
