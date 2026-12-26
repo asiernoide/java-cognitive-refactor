@@ -5,7 +5,10 @@ y de las definiciones de docs/ast-metrics.md, no de lo que devuelva hoy el anali
 """
 
 import functools
+import shutil
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from lib import ast_analyzer as ast
@@ -39,6 +42,15 @@ LINE_FIELDS = {"method_start_line", "method_end_line"}
 def scan_fixture(project, threshold=-1):
     """Escaneo cacheado de un fixture de solo lectura (cada JVM cuesta ~0,5 s)."""
     return tuple(scan(project, threshold))
+
+
+def scan_modern():
+    """Todos los métodos de ModernSyntax.java, copiado a un proyecto temporal con src/main/java."""
+    with tempfile.TemporaryDirectory(prefix="tfm_modern_") as tmp:
+        sources = Path(tmp) / "src" / "main" / "java" / "modern"
+        sources.mkdir(parents=True)
+        shutil.copy(MODERN_JAVA, sources)
+        return scan(Path(tmp))
 
 
 def methods_of(project, enclosing_class, cached=True):
@@ -100,23 +112,103 @@ class StructuralMetricsTests(unittest.TestCase):
         self.assertMetrics("loopBodies", foreach_count=2, simple_foreach_count=2,
                            loop_body_max_statements=3)
 
-    @known_bug(7)
     def test_ifs_inside_case_and_catch_are_counted(self):
         self.assertMetrics("ifsInsideSwitchAndCatch", max_if_nesting=2, nested_if_chains=2)
 
-    @known_bug(8)
+    def test_ifs_inside_nested_blocks_are_counted(self):
+        self.assertMetrics("ifsInsideLambda", max_if_nesting=2, nested_if_chains=1)
+        self.assertMetrics("ifsInsideAnonymousClass", max_if_nesting=2, nested_if_chains=1)
+        self.assertMetrics("ifsInsideSynchronizedAndLabel", max_if_nesting=2, nested_if_chains=1)
+        # la profundidad se arrastra a través del case: if > switch > if > if
+        self.assertMetrics("ifAroundSwitch", max_if_nesting=3, nested_if_chains=1)
+
     def test_outer_else_prevents_collapsing(self):
-        self.assertMetrics("outerElse", nested_if_chains=0)
+        self.assertMetrics("outerElse", nested_if_chains=0, nested_if_chains_with_else=0)
+        self.assertMetrics("bothElse", nested_if_chains=0, nested_if_chains_with_else=1)
 
-    @known_bug(9)
+    def test_else_if_without_else_is_still_collapsible(self):
+        # else if (b) { if (c) … } equivale a else if (b && c) …
+        self.assertMetrics("chainInElseIf", nested_if_chains=1, max_if_nesting=2)
+
+    def assertLoopPattern(self, method, pattern):
+        """El único foreach del método cuenta en `pattern` y en ninguna otra métrica."""
+        expected = dict.fromkeys(("map", "filter_map", "reduce"), 0)
+        if pattern is not None:
+            expected[pattern] = 1
+        self.assertMetrics(method, **{f"{p}_candidate_loops": n for p, n in expected.items()})
+
     def test_reduce_requires_an_accumulation(self):
-        self.assertMetrics("reduceWithGuard", reduce_candidate_loops=1)
-        self.assertMetrics("notAccumulating", reduce_candidate_loops=0)
+        for method in ("reduceWithGuard", "sumAndCount", "onlySum", "derivedValueWithGuard",
+                       "maxWithGuard", "maxWithCall", "accumulatesInField"):
+            with self.subTest(method=method):
+                self.assertLoopPattern(method, "reduce")
+        for method in ("notAccumulating", "indexIsNotTheResult", "accumulatesInsideTheLoop",
+                       "accumulationWithElse"):
+            with self.subTest(method=method):
+                self.assertLoopPattern(method, None)
 
-    @known_bug(10)
     def test_map_and_filter_require_simple_bodies(self):
-        self.assertMetrics("nestedLoopIsNotMap", map_candidate_loops=0)
-        self.assertMetrics("blockInsideFilterIsNotSimple", filter_map_candidate_loops=0)
+        for method in ("mapLoop", "straySemicolonsDoNotCount"):
+            with self.subTest(method=method):
+                self.assertLoopPattern(method, "map")
+        for method in ("nestedLoopIsNotMap", "blockInsideFilterIsNotSimple", "returnIsNotMap",
+                       "tryIsNotMap", "breakIsNotFilterMap", "emptyBodyIsNotMap"):
+            with self.subTest(method=method):
+                if method == "nestedLoopIsNotMap":   # tiene dos foreach: ninguno es candidato
+                    self.assertMetrics(method, foreach_count=2)
+                self.assertLoopPattern(method, None)
+
+
+@requires_java
+class ModernSyntaxTests(unittest.TestCase):
+    """Sintaxis de Java 12-17: records, switch con flechas, patrones y text blocks."""
+
+    # Valores contrastados con CognitiveComplexityVisitor de sonar-java 7.30.
+    COGNITIVE = {"clampedX": 1, "arrowStatement": 1, "patternMatching": 2, "textBlock": 1,
+                 "localRecord": 2}
+    # Etiquetas `case` de cada método: sentencia o expresión, y `case 1, 2` cuenta una vez.
+    CASES = {"switchExpression": 2, "groupedCases": 2, "arrowStatement": 1}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.methods = {m["method_name"]: m for m in scan_modern()}
+
+    def test_accepts_java_17_syntax(self):
+        for name, expected in self.COGNITIVE.items():
+            with self.subTest(method=name):
+                self.assertEqual(self.methods[name]["cognitive_complexity"], expected)
+
+    def test_contextual_keywords_are_still_valid_identifiers(self):
+        cases = {
+            "sealed.java": "class A { boolean sealed() { int sealed = 1; return sealed > 0; } }",
+            "permits.java": "class A { int m(int permits) { return permits; } }",
+            "record.java": "class record { int m() { return 1; } }",
+            # con sintaxis moderna en el mismo fichero
+            "mixed.java": "class A { int m(int sealed) { return switch (sealed) "
+                          "{ case 1 -> 1; default -> 0; }; } }",
+        }
+        with tempfile.TemporaryDirectory(prefix="tfm_keywords_") as tmp:
+            for name, source in cases.items():
+                with self.subTest(file=name):
+                    java = Path(tmp) / name
+                    java.write_text(source, encoding="utf-8")
+                    self.assertEqual(run_jar(java, 1).returncode, 0)
+
+    def test_case_labels_count_the_same_in_every_metric(self):
+        for name, cases in self.CASES.items():
+            with self.subTest(method=name):
+                m = self.methods[name]
+                self.assertEqual((m["switch_case_count"], m["branch_count"],
+                                  m["cyclomatic_complexity"]), (cases, cases, 1 + cases))
+
+    def test_methods_of_local_records_belong_to_the_enclosing_method(self):
+        self.assertIn("localRecord", self.methods)
+        self.assertNotIn("max", self.methods)
+
+    @known_bug(6)
+    def test_switch_expression_counts_like_a_switch(self):
+        # sonar-java (S3776) NO suma por una switch expression; ver la discusión en la issue.
+        self.assertEqual(self.methods["switchExpression"]["cognitive_complexity"], 1)
 
 
 @requires_java
@@ -173,13 +265,26 @@ class LookupTests(TempDirTestCase):
         self.assertEqual([m for m in methods if m["method_signature"] == "a(int)"],
                          [analyze(java, "All.a(int)")])
 
-    @known_bug(19)
     def test_class_prefix_matches_the_whole_class_name(self):
         java = self.tmp / "Pair.java"
         java.write_text("class Pair {\n  class MyInner { int m() { return 1; } }\n"
                         "  class Inner { int m() { if (true) { return 2; } return 3; } }\n}\n",
                         encoding="utf-8")
-        self.assertEqual(analyze(java, "Inner.m()")["enclosing_class"], "Pair.Inner")
+        for anchor, found in {"Inner.m()": "Pair.Inner", "Pair.Inner.m()": "Pair.Inner",
+                              "MyInner.m()": "Pair.MyInner"}.items():
+            with self.subTest(anchor=anchor):
+                self.assertEqual(analyze(java, anchor)["enclosing_class"], found)
+        self.assertEqual(run_jar(java, "ner.m()").returncode, 2)
+
+    def test_varargs_are_part_of_the_signature(self):
+        java = self.tmp / "Args.java"
+        java.write_text("class Args {\n  int m(String a) { return 1; }\n"
+                        "  int m(String... a) { if (true) { return 2; } return 3; }\n}\n",
+                        encoding="utf-8")
+        for anchor, complexity in {"m(String)": 0, "m(String...)": 1, "m(String ...)": 1}.items():
+            with self.subTest(anchor=anchor):
+                self.assertEqual(analyze(java, anchor)["cognitive_complexity"], complexity)
+        self.assertEqual(analyze(java, 3)["method_signature"], "m(String...)")
 
     def test_exit_codes(self):
         bad = self.tmp / "Bad.java"
@@ -194,13 +299,6 @@ class LookupTests(TempDirTestCase):
             with self.subTest(case=label):
                 self.assertEqual(run_jar(*args).returncode, code)
 
-    @known_bug(5)
-    def test_accepts_java_17_syntax(self):
-        self.assertEqual(analyze(MODERN_JAVA, "patternMatching(Object)")["cognitive_complexity"], 2)
-
-    @known_bug(6)
-    def test_switch_expression_counts_like_a_switch(self):
-        self.assertEqual(analyze(MODERN_JAVA, "switchExpression(int)")["cognitive_complexity"], 1)
 
 
 @requires_java

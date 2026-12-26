@@ -20,6 +20,7 @@ La métrica `cognitive_complexity` se calcula **100 % local** (sin SonarQube), r
 - **Integración:** la usa `ASTAnalyzer.analyzeMethod`; aparece como campo `cognitive_complexity` en los modos por línea/signatura y en `scan`.
 - **Exclusiones:** para replicar la regla `java:S3776` no se reportan los métodos declarados en clases anónimas o locales (su complejidad se contabiliza dentro del método contenedor) ni los métodos `equals`/`hashCode` ([SONARJAVA-4335](https://github.com/SonarSource/sonar-java/commit/85a99860ef908cb028fbbce48b3c31fe6acd41db)).
 - **Validación:** la implementación se contrastó con los valores reales de SonarQube para `fastjson` y coincide al **100 %** sobre la misma revisión del código (las discrepancias iniciales provenían de mezclar revisiones distintas de ese proyecto, no del algoritmo).
+- **Sintaxis admitida:** hasta Java 17 (`record`, `switch` con flechas, `instanceof` con patrón, text blocks, `sealed`). Una *switch expression* no suma CC por sí misma, porque `S3776` tampoco la cuenta: solo suma lo que contiene. Detalles en [docs/ast-metrics.md](docs/ast-metrics.md#sintaxis-admitida).
 - **Uso del analizador:** lo invoca `lib/ast_analyzer.py` (`scan_project_complex_methods`) desde `main.py` y `refactor_loop.py`.
 
 ## Requisitos

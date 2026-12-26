@@ -54,7 +54,7 @@ def classify_from_metrics(row: pd.Series) -> dict[str, int]:
         track["refactor_collapse_ifs_with_and"] = int(row["nested_if_chains"])
 
     # ── Lambda Map ──
-    # map_candidate_loops > 0: foreach con un unico statement simple
+    # map_candidate_loops > 0: foreach con una unica sentencia simple que no acumula
     if row["map_candidate_loops"] > 0:
         scores["refactor_lambda_map"] = 3
         track["refactor_lambda_map"] = int(row["map_candidate_loops"])
