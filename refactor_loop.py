@@ -632,6 +632,19 @@ def locate_original(project: str, rel_file: str, start_line: int):
     return orig_path, locate_sig, orig_meta
 
 
+def warn_if_different(orig_path: Path, orig_meta: dict, full_path: Path, base: dict) -> None:
+    """Avisa si el método de la copia no es el del proyecto escaneado.
+
+    Pasa si el proyecto ha cambiado desde que se creó la copia o si la copia ya tiene
+    refactorizado ese método. Los finales de línea no cuentan.
+    """
+    if extract_source(orig_path, orig_meta).splitlines() \
+            != extract_source(full_path, base).splitlines():
+        print(f"[AVISO] {full_path}: {base['method_signature']} no es igual que en "
+              f"{orig_path}; se refactoriza la versión de la copia. Usa --fresh o --run-id "
+              f"para partir de copias nuevas.")
+
+
 def generate_stream_candidates(client, project: str, work_path: Path, rel_file: str,
                                start_line: int, base: dict, techniques: list[str],
                                stats: dict) -> list[dict]:
@@ -669,7 +682,7 @@ def process_method(project: str, work_path: Path, row, client, dry_run: bool, st
         log_decision(project, rel_file, start_line, "not_found",
                      reason="método no localizado en el proyecto original")
         return "not_found"
-    _orig_path, locate_sig, orig_meta = located
+    orig_path, locate_sig, orig_meta = located
 
     # Localizar en la COPIA por firma cualificada (estable ante cambios de línea)
     base = ast.analyze_method_by_signature(str(full_path), locate_sig)
@@ -679,6 +692,7 @@ def process_method(project: str, work_path: Path, row, client, dry_run: bool, st
                      signature=orig_meta["method_signature"],
                      reason="método no localizado en la copia (firma cualificada)")
         return "not_found"
+    warn_if_different(orig_path, orig_meta, full_path, base)
 
     candidates = generate_stream_candidates(client, project, work_path, rel_file, start_line,
                                             base, techniques, stats)
@@ -758,6 +772,7 @@ def apply_best_candidate(work_path: Path, rel_file: str, signature: str, locate_
             work_path,
             f"refactor: {best['technique'].replace('refactor_', '')} CC {base_cc}->{best['cc']} "
             f"{rel_file} {signature}",
+            rel_file,
         )
         decision = "kept+commit"
         stats["kept_committed"] += 1
@@ -817,7 +832,7 @@ def finalize_method(project: str, work_path: Path, rel_file: str, start_line: in
 
 def batch_entry(project: str, work_path: Path, row) -> tuple[dict | None, str | None]:
     """Prepara un método para el batch: (entry, None) o (None, estado de error).
-    La source se toma del proyecto ORIGINAL (baseline)."""
+    El código que se envía al LLM es el de la copia, que es donde se aplica y se mide."""
     rel_file = str(row["file"])
     start_line = int(row["method_start_line"])
     full_path = work_path / rel_file
@@ -835,6 +850,7 @@ def batch_entry(project: str, work_path: Path, row) -> tuple[dict | None, str | 
     base = ast.analyze_method_by_signature(str(full_path), locate_sig)
     if base is None:
         return None, "not_found"
+    warn_if_different(orig_path, orig_meta, full_path, base)
 
     return {
         "project": project,
@@ -843,7 +859,7 @@ def batch_entry(project: str, work_path: Path, row) -> tuple[dict | None, str | 
         "signature": base["method_signature"],
         "locate_sig": locate_sig,
         "techniques": techniques,
-        "source": extract_source(orig_path, orig_meta),
+        "source": extract_source(full_path, base),
         "base": base,
         "base_cc": int(base["cognitive_complexity"]),
         "base_cyclo": int(base["cyclomatic_complexity"]),
@@ -1085,12 +1101,11 @@ def _prepare_workspaces(own_projects, work_dir: Path, fresh: bool = False) -> di
     """Crea/reutiliza las copias de trabajo y limpia restos de ejecuciones interrumpidas."""
     pairs = workspace.ensure_workspace(PROJECTS_DIR, str(work_dir), only=own_projects, fresh=fresh)
     for name, path in pairs:
-        st = subprocess.run(["git", "-C", str(path), "status", "--porcelain"],
-                            capture_output=True, text=True).stdout.strip()
-        if st:
-            print(f"[limpieza] {name}: se restauran {len(st.splitlines())} archivos "
-                  f"modificados (ejecución anterior interrumpida)")
-            subprocess.run(["git", "-C", str(path), "restore", "."], check=True)
+        leftovers = workspace.clean_leftovers(path)
+        if leftovers:
+            print(f"[limpieza] {name}: se deshacen {len(leftovers)} cambios sin commitear de la "
+                  f"copia (ejecución anterior interrumpida):\n  " + "\n  ".join(leftovers[:20])
+                  + ("\n  ..." if len(leftovers) > 20 else ""))
     return {name: path for name, path in pairs}
 
 

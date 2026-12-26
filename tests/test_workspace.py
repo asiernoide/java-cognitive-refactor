@@ -5,7 +5,7 @@ import unittest
 
 from lib import workspace
 from tests.support import (TempDirTestCase, captured_output, commit_subjects, git, init_repo,
-                           is_clean, known_bug, requires_git)
+                           is_clean, requires_git)
 
 SOURCE = "src/A.java"
 
@@ -45,7 +45,7 @@ class WorkspaceTests(TempDirTestCase):
         copy = self.ensure()["alpha"]
         (copy / SOURCE).write_text("class A { int refactored; }\n", encoding="utf-8")
         with captured_output():
-            workspace.git_commit(copy, "refactor: prueba")
+            workspace.git_commit(copy, "refactor: prueba", SOURCE)
         self.assertEqual(self.ensure()["alpha"], copy)
         self.assertEqual(commit_subjects(copy)[0], "refactor: prueba")
 
@@ -57,7 +57,7 @@ class WorkspaceTests(TempDirTestCase):
                 copy = self.ensure(only=[name])[name]
                 (copy / SOURCE).write_text("class A { int refactored; }\n", encoding="utf-8")
                 with captured_output():
-                    workspace.git_commit(copy, "refactor: prueba")
+                    workspace.git_commit(copy, "refactor: prueba", SOURCE)
                 (copy / "basura.txt").write_text("resto de otra ejecución", encoding="utf-8")
 
                 with captured_output():
@@ -95,16 +95,82 @@ class WorkspaceTests(TempDirTestCase):
         copy = self.ensure()["alpha"]
         (copy / SOURCE).write_text("class A { int x; }\n", encoding="utf-8")
         with captured_output():
-            workspace.git_commit(copy, "refactor: identidad")
+            workspace.git_commit(copy, "refactor: identidad", SOURCE)
         self.assertTrue(is_clean(copy))
         self.assertEqual(git(copy, "log", "-1", "--pretty=%an").strip(), "tfm-refactor")
 
-    @known_bug(2)
     def test_the_copy_reflects_uncommitted_changes_of_the_project(self):
-        init_repo(self.projects / "alpha")
-        (self.projects / "alpha" / SOURCE).write_text("class A { int local; }\n", encoding="utf-8")
+        project = self.projects / "alpha"
+        (project / ".gitignore").write_text("gen/\n*.log\n", encoding="utf-8")
+        (project / "src/Old.java").write_text("class Old {}\n", encoding="utf-8")
+        (project / "src/Staged.java").write_text("class Staged {}\n", encoding="utf-8")
+        init_repo(project)
+        (project / SOURCE).write_text("class A { int local; }\n", encoding="utf-8")
+        (project / "src/Old.java").unlink()
+        (project / "src/Staged.java").write_text("class Staged { int x; }\n", encoding="utf-8")
+        git(project, "add", "src/Staged.java")
+        for new in ("src/sub dir/Año.java", "gen/Generated.java", "gen/Generated.class", "run.log"):
+            (project / new).parent.mkdir(exist_ok=True)
+            (project / new).write_text("class N {}\n", encoding="utf-8")
+        before = git(project, "status", "--porcelain")
+
         copy = self.ensure(only=["alpha"])["alpha"]
-        self.assertEqual((copy / SOURCE).read_text(encoding="utf-8"), "class A { int local; }\n")
+
+        def java_files(root):
+            return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*.java")}
+        self.assertEqual(java_files(copy), java_files(project))
+        self.assertIn("gen/Generated.java", java_files(copy))     # ignorado, pero se escanea
+        self.assertFalse((copy / "gen/Generated.class").exists())
+        self.assertFalse((copy / "run.log").exists())
+        self.assertTrue(is_clean(copy))
+        self.assertEqual(commit_subjects(copy)[1:], ["initial"])  # los cambios, en su commit
+        self.assertEqual(git(project, "status", "--porcelain"), before)
+
+        # los ficheros que git ignora también se pueden restaurar
+        (copy / "gen/Generated.java").write_text("roto", encoding="utf-8")
+        workspace.git_restore(copy, "gen/Generated.java")
+        self.assertEqual(java_files(copy), java_files(project))
+
+    def test_a_nested_repository_is_reported(self):
+        init_repo(self.projects / "alpha")
+        nested = self.projects / "alpha" / "lib" / "nested"
+        nested.mkdir(parents=True)
+        (nested / "B.java").write_text("class B {}\n", encoding="utf-8")
+        init_repo(nested)
+        with captured_output() as output:
+            workspace.ensure_workspace(str(self.projects), str(self.work), only=["alpha"])
+        self.assertIn("lib/nested", output.getvalue())
+        self.assertTrue(is_clean(self.work / "alpha"))
+
+    def test_a_commit_only_includes_the_refactored_file(self):
+        copy = self.ensure()["alpha"]
+        (copy / SOURCE).write_text("class A { int x; }\n", encoding="utf-8")
+        (copy / "target").mkdir()
+        (copy / "target/A.class").write_text("binario", encoding="utf-8")
+        (copy / "report.txt").write_text("informe", encoding="utf-8")
+        git(copy, "add", "report.txt")
+        with captured_output():
+            workspace.git_commit(copy, "refactor: prueba", SOURCE.replace("/", "\\"))
+        self.assertEqual(git(copy, "show", "--name-only", "--format=", "HEAD").split(), [SOURCE])
+
+    def test_leftovers_of_an_interrupted_run_are_removed(self):
+        (self.projects / "alpha" / ".gitignore").write_text("target/\n", encoding="utf-8")
+        copy = self.ensure()["alpha"]
+        self.assertEqual(workspace.clean_leftovers(copy), [])
+        (copy / SOURCE).write_text("a medias", encoding="utf-8")
+        for path in ("reports/r.txt", "target/A.class"):
+            (copy / path).parent.mkdir()
+            (copy / path).write_text("x", encoding="utf-8")
+        self.assertEqual(len(workspace.clean_leftovers(copy)), 2)
+        self.assertTrue(is_clean(copy))
+        self.assertFalse((copy / "reports").exists())
+        self.assertTrue((copy / "target/A.class").exists())   # compilación ignorada: se conserva
+        self.assertIn("alpha", (copy / SOURCE).read_text(encoding="utf-8"))
+
+    def test_leftovers_are_only_removed_from_a_working_copy(self):
+        init_repo(self.projects)
+        with self.assertRaises(FileNotFoundError):
+            workspace.clean_leftovers(self.projects / "alpha")
 
 
 if __name__ == "__main__":
