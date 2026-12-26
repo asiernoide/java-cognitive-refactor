@@ -233,7 +233,15 @@ python export_examples.py [--run-id <nombre>] [--project <p>] [--technique extra
 - **`lib.failure_analysis`** da una causa a cada método que acaba sin refactor: sin recomendación (y si se quedó a un criterio de Extract Method), sin candidato válido (no parsea, cambia la firma, respuesta truncada, error de la API…) o se mantiene el original (ningún candidato reduce la CC, o la reduce a costa de la ciclomática). Lee logs v1 y v2.
 - **`export_examples.py`** elige por cada técnica los refactors que más reducen la CC, y por separado los problemáticos: no compilan, rompen tests, o bajan la CC pero suben la ciclomática. Los dos primeros casos salen de los informes de `validate_refactors.py`, así que conviene lanzarlo antes.
 
-### 11. Uso directo del analizador AST
+### 11. Comparar el recomendador con el etiquetado original
+
+```bash
+python compare_labelers.py data/reference/original_labels_989.csv [--random-forest] [--format latex]
+```
+
+Da precisión, recall y F1 por técnica (y micro/macro) frente a las etiquetas originales. Compara sobre los mismos métodos la primera versión del recomendador, la actual y, con `--random-forest`, un Random Forest. Detalles en [docs/labeler-script.md](docs/labeler-script.md#comparación-con-el-etiquetado-original).
+
+### 12. Uso directo del analizador AST
 
 ```bash
 # Escaneo de un proyecto: métodos con cognitive_complexity > umbral (15 por defecto)
@@ -282,6 +290,7 @@ Los tests comprueban **comportamiento observable**, no la implementación, para 
 | `test_config.py` | `lib/config.py`: rutas y tipos, que el README y `.env.example` estén al día y que el pipeline funcione desde cualquier directorio |
 | `test_data_pipeline.py` | `main.py` → agregado → dataset clasificado, y el dataset de entrenamiento |
 | `test_classifier.py` | Las reglas de `docs/labeler-script.md` e invariantes (máximo dos técnicas, determinismo) |
+| `test_compare_labelers.py` | Precisión, recall y F1 (contrastados con scikit-learn) y comparación de recomendadores |
 | `test_results.py` | Causas de los métodos sin refactor y ejemplos antes/después |
 | `test_validate_refactors.py` | La validación funcional con un build simulado: qué refactor rompe la compilación o los tests, muestra, cobertura y detección de Maven, Gradle y Ant |
 | `test_workspace.py`, `test_tooling.py` | Copias de trabajo, reparto en paralelo, fusión de logs y panel de progreso |
@@ -315,6 +324,7 @@ java-cognitive-refactor/
 ├── run_parallel.py          # Lanzador paralelo del bucle (N workers)
 ├── validate_refactors.py    # Validación funcional: compilación, tests y cobertura
 ├── export_examples.py       # Ejemplos antes/después en Markdown o LaTeX
+├── compare_labelers.py      # P, R y F1 de los recomendadores frente al etiquetado original
 ├── lib/                     # config.py · ast_analyzer.py · llm_client.py · workspace.py · progress_monitor.py
 │                            # candidates.py · refactor_log.py · scoring.py · lambda_rescoring.py
 ├── ast-analyzer/            # Analizador Java (Maven + JavaParser) → .jar

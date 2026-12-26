@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from lib import config  # noqa: E402
 from lib.refactor_log import is_dry_run  # noqa: E402
-from refactor_loop import TARGETS  # reutiliza las columnas de técnicas
+from lib.techniques import TARGETS  # noqa: E402
 
 
 def load_chosen_technique(log_path: Path) -> dict:
@@ -27,9 +27,9 @@ def load_chosen_technique(log_path: Path) -> dict:
 
     Devuelve {(project, file, start_line) -> technique} con la técnica del ÚLTIMO
     estado `kept` de cada método (el refactor que produce el estado final de la
-    copia de trabajo). Usar el último estado a secas sería incorrecto: un método
-    puede re-evaluarse después de ser refactorizado y quedar `keep_original` sin
-    deshacer el refactor previo."""
+    copia de trabajo). Usar el último estado a secas sería incorrecto con los logs
+    anteriores a `--run-id`, donde un método ya refactorizado se podía volver a evaluar
+    y quedar `keep_original` sin deshacer el refactor previo."""
     chosen = {}
     with open(log_path, encoding="utf-8") as f:
         for line in f:
@@ -50,9 +50,7 @@ def build_project_csv(csv_path: Path, project: str, chosen: dict) -> pd.DataFram
     las columnas de técnica marcadas a partir del log (un único '1' por método)."""
     df = pd.read_csv(csv_path)
     before = len(df)
-    # Eliminar filas duplicadas por (file, method_start_line): el dataset original
-    # contiene el mismo método repetido en algún caso (p. ej. analizado desde dos
-    # raíces de módulo), lo que ensuciaría el dataset de entrenamiento.
+    # Un método repetido en el CSV contaría dos veces en el entrenamiento
     df = df.drop_duplicates(subset=["file", "method_start_line"], keep="first")
     for t in TARGETS:
         df[t] = 0

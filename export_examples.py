@@ -26,14 +26,9 @@ from pathlib import Path
 
 from lib import ast_analyzer as ast
 from lib import candidates, config, refactor_log
-from metrics_classifier import TARGETS
+from lib.techniques import NAMES, TARGETS
 from refactor_loop import extract_source
 from validate_refactors import Refactor, read_refactors
-
-NAMES = {"refactor_extract_method": "Extract Method",
-         "refactor_collapse_ifs_with_and": "Colapsar if con &&",
-         "refactor_lambda_map": "Lambda Map", "refactor_lambda_filter_map": "Lambda Filter + Map",
-         "refactor_lambda_reduce": "Lambda Reduce"}
 
 
 @dataclass

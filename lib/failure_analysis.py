@@ -23,7 +23,8 @@ import pandas as pd
 
 from lib import config, refactor_log
 from lib.refactor_log import CANDIDATE, method_key
-from metrics_classifier import TARGETS, extract_method_conditions
+from lib.techniques import TARGETS
+from metrics_classifier import extract_method_conditions
 
 # Motivo registrado en el log -> causa. Vale la primera que coincide.
 _CAUSES = [
