@@ -62,11 +62,11 @@ De las versiones generadas para un método se elige la de mayor score, con penal
 S = ΔCC − λ·max(0, ΔCyclo)
 ```
 
-con `ΔCC = CC_base − CC_candidato` y `ΔCyclo = Cyclo_candidato − Cyclo_base`. Solo se aplica (y se commitea en la copia de trabajo) el candidato con `S > 0`; en caso contrario se mantiene el método original. Empates → menor ciclomática; después → semilla `REFACTOR_SEED`. En **Extract Method** la CC/ciclomática del candidato se mide como **total = método principal + métodos extraídos**, para que extraer lógica a sub-métodos no reduzca la CC artificialmente.
+con `ΔCC = CC_base − CC_candidato` y `ΔCyclo = Cyclo_candidato − Cyclo_base`. Solo se aplica (y se commitea en la copia de trabajo) el candidato con `S > 0`; en caso contrario se mantiene el método original. Empates → menor ciclomática; después → semilla `REFACTOR_SEED`. La CC/ciclomática del candidato es siempre **total = método principal + métodos nuevos que añade**, sea cual sea la técnica, para que mover lógica a otros métodos no reduzca la CC artificialmente.
 
 ### Validación de candidatos
 
-Un candidato es válido si el archivo sigue siendo parseable y el método se localiza por signatura con la firma original; las salidas no parseables, vacías, con *fences* de Markdown o que cambian la firma se descartan. `REFACTOR_RUN_TESTS` (`never`/`auto`/`always`, **experimental**) ejecuta y cronometra la suite de pruebas del proyecto antes/después del pase cuando hay build tool y tests; el resto del pipeline solo depende del parseo.
+Un candidato es válido si el archivo sigue siendo parseable, el método conserva su firma, el resto de métodos del archivo sigue intacto y todos los métodos nuevos se pueden medir (uno que no se puede medir, o que ya existía en la clase, invalida el candidato); las salidas no parseables, vacías, con *fences* de Markdown o que cambian la firma se descartan. `REFACTOR_RUN_TESTS` (`never`/`auto`/`always`, **experimental**) ejecuta y cronometra la suite de pruebas del proyecto antes/después del pase cuando hay build tool y tests; el resto del pipeline solo depende del parseo.
 
 ## Uso
 
@@ -152,6 +152,9 @@ java -jar ast-analyzer/ast-analyzer.jar <archivo.java> "nombreMetodo(int, java.l
 
 # Por signatura con clase contenedora (varias clases en el archivo)
 java -jar ast-analyzer/ast-analyzer.jar <archivo.java> "MiClase.nombreMetodo(int)"
+
+# Todos los métodos de un archivo (así se mide lo que añade un candidato)
+java -jar ast-analyzer/ast-analyzer.jar <archivo.java> --all
 ```
 
 Las raíces de fuentes se autodetectan por módulo: cada directorio con `pom.xml`, `build.gradle` o `build.xml` aporta su `src/main/java` (o `src` en layouts Ant); se excluyen tests y directorios de build.
@@ -175,6 +178,7 @@ Los tests comprueban **comportamiento observable**, no la implementación, para 
 | Fichero | Qué fija |
 |---|---|
 | `test_analyzer.py` | El CLI del analizador: Cognitive Complexity según la especificación de SonarSource, ciclomática, métricas de `docs/ast-metrics.md`, búsqueda por línea/firma y modo `scan` |
+| `test_candidates.py` | Qué cuenta como complejidad de un candidato (`lib/candidates.py`): métodos nuevos, repetidos, perdidos o que no se pueden medir |
 | `test_refactor_loop.py` | El bucle de principio a fin con un LLM simulado por HTTP, el JAR real y git: qué se aplica, qué se descarta, qué queda en el log, reanudación y modos stream/batch |
 | `test_refactor_log.py` | Lectura de logs v1 y v2 y el resumen `python -m lib.refactor_log` (cada candidato se cuenta una vez) |
 | `test_lambda_rescoring.py` | Re-puntuación de λ: la regla de selección con otros λ, desempates, bases fijas y comparación con una ejecución |
@@ -211,7 +215,7 @@ java-cognitive-refactor/
 ├── refactor_loop.py         # Bucle de refactorización con LLM
 ├── run_parallel.py          # Lanzador paralelo del bucle (N workers)
 ├── lib/                     # ast_analyzer.py · llm_client.py · workspace.py · progress_monitor.py
-│                            # refactor_log.py · scoring.py · lambda_rescoring.py
+│                            # candidates.py · refactor_log.py · scoring.py · lambda_rescoring.py
 ├── ast-analyzer/            # Analizador Java (Maven + JavaParser) → .jar
 ├── data/                    # Scripts de agregación/dataset y salidas (CSV, logs)
 ├── analysis/                # Comparativa ML y gráficas de resultados

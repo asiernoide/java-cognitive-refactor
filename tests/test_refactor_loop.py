@@ -276,6 +276,9 @@ class LoopHarness:
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()
                 if line.strip()]
 
+    def events(self, event) -> list[dict]:
+        return [e for e in self.entries() if e.get("event") == event]
+
     def method_entries(self, name) -> list[dict]:
         return [e for e in self.entries() if self.lines.get(e.get("start_line")) == name]
 
@@ -506,6 +509,57 @@ class ExtractMethodTests(SharedRunsTestCase):
 
 @requires_java
 @requires_git
+class AddedCodeTests(HarnessMixin, TempDirTestCase):
+    """Todo el código que añade un candidato cuenta, sea cual sea la técnica (#1)."""
+
+    def test_helpers_count_for_every_technique(self):
+        main, helpers = FAKE_EXTRACT
+        answers = {"stream": main + "\n\n" + helpers[0],   # dos declaraciones en el texto
+                   "batch": (main, helpers)}                # new_methods en una técnica lambda
+        for mode, answer in answers.items():
+            with self.subTest(mode=mode):
+                run = self.harness(lambda call: answer, {"countPositive": [MAP]}).run(mode=mode)
+                self.assertEqual(run.status("countPositive"), "keep_original")
+                candidate, = [e for e in run.events("candidate") if e["valid"]]
+                self.assertEqual((candidate["main_cc"], candidate["extracted_cc"],
+                                  candidate["candidate_cc"]), (0, 6, 6))
+                self.assertEqual(candidate["new_method_count"], 1)
+                self.assertNotIn("countPositiveRows", run.work_text())
+
+    def test_an_added_method_that_cannot_be_measured_invalidates_the_candidate(self):
+        main, helpers = REAL_EXTRACT
+        cases = {"no es un método": "int notAMethod = 0;",
+                 "ya existe en la clase": "private int untouched(int b) { return b; }"}
+        for label, extra in cases.items():
+            with self.subTest(case=label):
+                run = self.harness(lambda call: (main, helpers + [extra]),
+                                   {"countNonEmpty": [EXTRACT]}).run()
+                self.assertEqual(run.status("countNonEmpty"), "no_valid_candidate")
+                rejected, = run.events("candidate")
+                self.assertFalse(rejected["valid"])
+                self.assertRegex(rejected["reason"], "métodos nuevos|ya existen")
+
+    def test_a_candidate_cannot_damage_the_rest_of_the_class(self):
+        # Cierra la clase antes de tiempo: parsea, pero el resto de métodos cambian de clase.
+        broken = TRIM_WITH_STREAMS + "\n}\nclass Rest {"
+        run = self.harness(lambda call: broken, {"trimAll": [MAP]}).run()
+        self.assertEqual(run.status("trimAll"), "no_valid_candidate")
+        self.assertEqual(run.work_text(), run.original)
+
+    def test_methods_of_the_same_file_do_not_interfere_across_batches(self):
+        # Con lotes de 3, el 4.º método se prepara antes de aplicar los otros tres, que
+        # cambian las líneas del fichero.
+        names = {"trimAll": "trim", "upperAll": "toUpperCase", "lowerAll": "toLowerCase",
+                 "stripAll": "strip"}
+        run = self.harness(lambda call: stream_version(call.method, names[call.method]),
+                           {name: [MAP] for name in names}).run(mode="batch")
+        self.assertEqual({name: run.status(name) for name in names},
+                         dict.fromkeys(names, ACCEPTED))
+        self.assertEqual(len(run.llm.calls), 4)   # ni reintentos ni fallback
+
+
+@requires_java
+@requires_git
 class RobustnessTests(HarnessMixin, TempDirTestCase):
     """Reanudación, dry-run y recuperación ante respuestas defectuosas del LLM."""
 
@@ -573,13 +627,6 @@ class RobustnessTests(HarnessMixin, TempDirTestCase):
 @requires_git
 class KnownBugTests(HarnessMixin, TempDirTestCase):
     """Comportamiento esperado que hoy falla; cada test enlaza su issue."""
-
-    @known_bug(1)
-    def test_helpers_count_for_every_technique(self):
-        main, helpers = FAKE_EXTRACT
-        run = self.harness(lambda call: main + "\n\n" + helpers[0],
-                           {"countPositive": [MAP]}).run()
-        self.assertEqual(run.status("countPositive"), "keep_original")
 
     @known_bug(3)
     def test_a_fresh_run_starts_from_the_original_code(self):

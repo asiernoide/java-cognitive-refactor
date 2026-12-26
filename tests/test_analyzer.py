@@ -159,6 +159,20 @@ class LookupTests(TempDirTestCase):
         self.assertEqual(inner["cognitive_complexity"], 1)
         self.assertEqual(analyze(java, "Outer.m()")["cognitive_complexity"], 0)
 
+    def test_all_lists_the_methods_of_one_file(self):
+        java = self.tmp / "All.java"
+        java.write_text("class All {\n  All() { }\n  int a() { return 1; }\n  int a(int x) { return x; }\n"
+                        "  abstract static class Inner {\n    abstract void noBody();\n"
+                        "    public boolean equals(Object o) { return new Object() {\n"
+                        "      boolean same() { return true; } }.same(); }\n  }\n}\n",
+                        encoding="utf-8")
+        methods = analyze(java, "--all")
+        self.assertEqual({(m["enclosing_class"], m["method_signature"]) for m in methods},
+                         {("All", "All()"), ("All", "a()"), ("All", "a(int)"),
+                          ("All.Inner", "equals(Object)")})
+        self.assertEqual([m for m in methods if m["method_signature"] == "a(int)"],
+                         [analyze(java, "All.a(int)")])
+
     @known_bug(19)
     def test_class_prefix_matches_the_whole_class_name(self):
         java = self.tmp / "Pair.java"
@@ -286,6 +300,21 @@ class PythonWrapperTests(TempDirTestCase):
         with captured_output():
             self.assertIsNone(ast.analyze_method(str(bad), 1))
         self.assertTrue(ast.last_error)
+
+    @requires_java
+    def test_all_methods_follow_the_content_of_the_file(self):
+        java = self.tmp / "A.java"
+        java.write_text("class A { void m() {} }", encoding="utf-8")
+        names = lambda: [m["method_name"] for m in ast.analyze_all_methods(str(java))]
+        self.assertEqual(names(), ["m"])
+        with mock.patch.object(ast.subprocess, "run") as run:
+            self.assertEqual(names(), ["m"])   # mismo contenido: no arranca otra JVM
+        run.assert_not_called()
+        java.write_text("class A { void m() {} void n() {} }", encoding="utf-8")
+        self.assertEqual(names(), ["m", "n"])
+        java.write_text("class A { void m( }", encoding="utf-8")
+        with captured_output():
+            self.assertIsNone(ast.analyze_all_methods(str(java)))
 
     @requires_java
     def test_scan_returns_one_row_per_complex_method(self):

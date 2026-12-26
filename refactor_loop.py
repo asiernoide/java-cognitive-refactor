@@ -4,8 +4,8 @@ Bucle de refactorización con LLM.
 Lee el dataset clasificado (analysis/output/aggregated_method_data_metrics_labels.csv,
 columnas refactor_* = 1) y, para cada método, genera candidatos y elige el mejor
 por el score S = ΔCC − λ·max(0, ΔCyclo); aplica y commitea solo si S > 0. Trabaja
-sobre copias (out/), sin tocar projects/. En Extract Method la CC/Ciclomática del
-candidato es el TOTAL (principal + extraídos).
+sobre copias (out/), sin tocar projects/. La CC/Ciclomática del candidato es el TOTAL
+del código que añade (método principal + métodos nuevos), con cualquier técnica.
 
 REFACTOR_MODE=stream: una llamada por técnica; batch: varios métodos en UNA
 llamada con reintentos dirigidos de los fallidos (error exacto como feedback) y
@@ -33,7 +33,6 @@ import os
 import random
 import re
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 
@@ -41,6 +40,7 @@ import pandas as pd
 from dotenv import load_dotenv
 
 from lib import ast_analyzer as ast
+from lib import candidates as cand
 from lib import llm_client, progress_monitor, refactor_log, scoring, workspace
 from lib.refactor_log import CANDIDATE, DECISION, FILTER, LLM_CALL, RUN_CONFIG, TESTS
 
@@ -351,21 +351,6 @@ def extract_source(full_path: Path, base: dict) -> str:
     return "".join(lines[start - 1:end])
 
 
-def measure_method_snippet(source: str) -> dict | None:
-    """Mide un método aislado (p.ej. extraído) envolviéndolo en una clase temporal."""
-    code = "class T {\n" + source + "\n}\n"
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile("w", suffix=".java", delete=False,
-                                         encoding="utf-8") as f:
-            f.write(code)
-            tmp = f.name
-        return ast.analyze_method(tmp, 2)
-    finally:
-        if tmp:
-            os.unlink(tmp)
-
-
 def looks_like_java_method(code: str) -> bool:
     """Guard: rechaza salidas vacías o que no parecen un método Java."""
     stripped = (code or "").strip()
@@ -403,12 +388,16 @@ def request_refactor(client, technique: str, signature: str, source: str):
 
 
 def try_technique(client, project: str, work_path: Path, rel_file: str, start_line: int,
-                  base: dict, technique: str, locate_sig: str) -> dict | None:
+                  base: dict, technique: str) -> dict | None:
     """Aplica una técnica (LLM → aplicar → medir → deshacer) y devuelve el candidato."""
-    source = extract_source(work_path / rel_file, base)
     signature = base["method_signature"]
     where = dict(project=project, file=rel_file, start_line=start_line,
                  signature=signature, technique=technique)
+    current = locate_in_copy(work_path / rel_file, cand.method_id(base))
+    if current is None:
+        log_rejected_candidate(**where, reason="no se encuentra el método en la copia de trabajo")
+        return None
+    source = extract_source(work_path / rel_file, current)
 
     try:
         main_code, new_methods, usage = request_refactor(client, technique, signature, source)
@@ -422,66 +411,62 @@ def try_technique(client, project: str, work_path: Path, rel_file: str, start_li
         log_rejected_candidate(**where, reason="salida del LLM vacía o demasiado corta")
         return None
 
-    return evaluate_candidate(work_path, rel_file, base, locate_sig, technique,
-                              main_code, new_methods, project, tokens=tokens,
-                              start_line=start_line)
+    candidate, _reason = evaluate_candidate(work_path, rel_file, base, technique,
+                                            main_code, new_methods, project, tokens=tokens,
+                                            start_line=start_line)
+    return candidate
 
 
-def evaluate_candidate(work_path: Path, rel_file: str, base: dict, locate_sig: str,
+def locate_in_copy(full_path: Path, target: tuple[str, str]) -> dict | None:
+    """Métricas y líneas ACTUALES del método en la copia (None si no se encuentra).
+
+    Las líneas medidas al preparar el método pueden haber quedado viejas: otro método
+    del mismo fichero puede haberse refactorizado entre medias.
+    """
+    methods = ast.analyze_all_methods(str(full_path))
+    return cand.find_method(methods, target) if methods else None
+
+
+def evaluate_candidate(work_path: Path, rel_file: str, base: dict,
                        technique: str, main_code: str, new_methods: list,
                        project: str, tokens: int = 0,
-                       start_line: int | None = None) -> dict | None:
-    """Aplica → mide → revierte. En Extract la CC/Ciclomática del candidato es el
-    TOTAL (principal + extraídos), para no reducir la CC artificialmente."""
+                       start_line: int | None = None) -> tuple[dict | None, str | None]:
+    """Aplica → mide → revierte. Devuelve (candidato, None) o (None, motivo del rechazo).
+
+    La CC y la ciclomática del candidato son el TOTAL del código que añade: el método
+    principal más todos los métodos nuevos, con cualquier técnica. Así, mover la
+    complejidad a otro método no cuenta como reducirla.
+    """
     full_path = work_path / rel_file
-    signature = base["method_signature"]
-    where = dict(project=project, file=rel_file, start_line=start_line,
-                 signature=signature, technique=technique)
+    target = cand.method_id(base)
 
-    if not apply_candidate(full_path, base, main_code, new_methods):
-        log_rejected_candidate(**where, reason="no se pudo insertar el candidato en el fichero")
-        return None
+    def reject(reason: str) -> tuple[None, str]:
+        log_rejected_candidate(project=project, file=rel_file, start_line=start_line,
+                               signature=base["method_signature"], technique=technique,
+                               reason=reason)
+        return None, reason
 
-    # validar parseo y firma (re-localiza por firma cualificada, estable ante cambios)
-    measured = ast.analyze_method_by_signature(str(full_path), locate_sig)
-    workspace.git_restore(work_path, rel_file)  # deshacer el cambio
+    current = locate_in_copy(full_path, target)
+    if current is None:
+        return reject("no se encuentra el método en la copia de trabajo")
+    before = ast.analyze_all_methods(str(full_path))
 
-    if measured is None:
-        log_rejected_candidate(**where, reason="no parsea o no se encuentra el método")
-        return None
-    if measured.get("method_signature") != signature:
-        log_rejected_candidate(**where, reason="la firma cambió")
-        return None
+    if not apply_candidate(full_path, current, main_code, new_methods):
+        return reject("no se pudo insertar el candidato en el fichero")
+    try:
+        after = ast.analyze_all_methods(str(full_path))
+    finally:
+        workspace.git_restore(work_path, rel_file)  # deshacer el cambio
 
-    main_cc = int(measured["cognitive_complexity"])
-    main_cyclo = int(measured["cyclomatic_complexity"])
-    extracted_cc = 0
-    extracted_cyclo = 0
-    extracted_loc = 0
-    extracted_inv = 0
-    if technique == "refactor_extract_method":
-        for nm in new_methods:
-            m = measure_method_snippet(nm)
-            if m is not None:
-                extracted_cc += int(m["cognitive_complexity"])
-                extracted_cyclo += int(m["cyclomatic_complexity"])
-                extracted_loc += int(m["loc"])
-                extracted_inv += int(m["method_invocations"])
+    if after is None:
+        return reject(f"no parsea: {ast.last_error}" if ast.last_error else "no parsea")
+    try:
+        measured = cand.measure(before, after, target, declared_helpers=len(new_methods or []))
+    except cand.InvalidCandidate as e:
+        return reject(str(e))
 
-    return {
-        "technique": technique,
-        "cc": main_cc + extracted_cc,
-        "cyclo": main_cyclo + extracted_cyclo,
-        "loc": int(measured["loc"]) + extracted_loc,
-        "invocations": int(measured["method_invocations"]) + extracted_inv,
-        "tokens": tokens,
-        "code": main_code,
-        "new_methods": new_methods,
-        "main_cc": main_cc,
-        "extracted_cc": extracted_cc,
-        "main_cyclo": main_cyclo,
-        "extracted_cyclo": extracted_cyclo,
-    }
+    return {"technique": technique, "tokens": tokens, "code": main_code,
+            "new_methods": new_methods, **measured}, None
 
 
 def select_best(candidates: list[dict], base_cc: int, base_cyclo: int) -> tuple[dict | None, float]:
@@ -608,14 +593,13 @@ def locate_original(project: str, rel_file: str, start_line: int):
 
 def generate_stream_candidates(client, project: str, work_path: Path, rel_file: str,
                                start_line: int, base: dict, techniques: list[str],
-                               locate_sig: str, stats: dict) -> list[dict]:
+                               stats: dict) -> list[dict]:
     """Genera candidatos en modo stream (una llamada LLM por técnica)."""
     candidates = []
     for t in techniques:
-        cand = try_technique(client, project, work_path, rel_file, start_line, base, t,
-                             locate_sig)
-        if cand is not None:
-            candidates.append(cand)
+        candidate = try_technique(client, project, work_path, rel_file, start_line, base, t)
+        if candidate is not None:
+            candidates.append(candidate)
         stats["candidates"] += 1
     return candidates
 
@@ -656,7 +640,7 @@ def process_method(project: str, work_path: Path, row, client, dry_run: bool, st
         return "not_found"
 
     candidates = generate_stream_candidates(client, project, work_path, rel_file, start_line,
-                                            base, techniques, locate_sig, stats)
+                                            base, techniques, stats)
     return finalize_method(project, work_path, rel_file, start_line,
                            base["method_signature"], locate_sig,
                            int(base["cognitive_complexity"]),
@@ -707,6 +691,7 @@ def log_candidates(project: str, rel_file: str, start_line: int, signature: str,
                   candidate_loc=c["loc"], candidate_invocations=c["invocations"],
                   main_cc=c.get("main_cc"), extracted_cc=c.get("extracted_cc"),
                   main_cyclo=c.get("main_cyclo"), extracted_cyclo=c.get("extracted_cyclo"),
+                  new_method_count=c.get("new_method_count"),
                   score=c.get("score"), tokens=c["tokens"],
                   valid=True, kept=(c is applied))
 
@@ -895,14 +880,14 @@ def _evaluate_batch_method(work_path: Path, entry: dict, refactors: list[dict],
             log_rejected_candidate(**where, technique=technique,
                                    reason="salida del LLM vacía o demasiado corta")
             continue
-        cand = evaluate_candidate(work_path, entry["rel_file"], entry["base"],
-                                  entry["locate_sig"], technique, main_code,
-                                  new_methods, entry["project"], tokens=batch_tokens,
-                                  start_line=entry["start_line"])
-        if cand is not None:
-            candidates.append(cand)
+        candidate, reason = evaluate_candidate(work_path, entry["rel_file"], entry["base"],
+                                               technique, main_code, new_methods,
+                                               entry["project"], tokens=batch_tokens,
+                                               start_line=entry["start_line"])
+        if candidate is not None:
+            candidates.append(candidate)
         else:
-            errors.append(ast.last_error or "no parsea o cambia la firma")
+            errors.append(reason)
         stats["candidates"] += 1
     if not refactors:
         errors.append("el LLM no devolvió ningún refactor para este método")
@@ -952,8 +937,7 @@ def _stream_fallback(client, work_path: Path, entry: dict, dry_run: bool, stats:
     (vía finalize_method) o None si no generó ningún candidato válido."""
     candidates = generate_stream_candidates(client, entry["project"], work_path,
                                             entry["rel_file"], entry["start_line"],
-                                            entry["base"],
-                                            entry["techniques"], entry["locate_sig"], stats)
+                                            entry["base"], entry["techniques"], stats)
     if not candidates:
         return None
     return finalize_method(entry["project"], work_path, entry["rel_file"], entry["start_line"],

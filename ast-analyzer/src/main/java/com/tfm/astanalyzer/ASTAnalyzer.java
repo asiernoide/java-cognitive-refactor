@@ -43,6 +43,7 @@ import java.util.stream.Stream;
  * Uso:
  *   java -jar ast-analyzer.jar <archivo.java> <numero_linea>
  *   java -jar ast-analyzer.jar <archivo.java> <firma>
+ *   java -jar ast-analyzer.jar <archivo.java> --all
  *   java -jar ast-analyzer.jar scan <raiz_proyecto> [umbral]
  *
  * Donde:
@@ -50,6 +51,9 @@ import java.util.stream.Stream;
  *   - <firma> es "nombreMetodo(tipo1,tipo2)" (único dentro de una clase), con
  *     prefijo de clase opcional "Clase.nombreMetodo(tipo1)". Sirve para localizar
  *     métodos tras un refactor, cuando las líneas ya no son válidas.
+ *   - "--all" devuelve un JSON array con todos los métodos con cuerpo del fichero (sin
+ *     los de clases anónimas o locales, que cuentan dentro del método que los contiene).
+ *     Sirve para saber qué métodos añade un refactor comparando el antes y el después.
  *   - "scan <raiz_proyecto> [umbral]" recorre el proyecto (los archivos .java)
  *     y devuelve un JSON array con todos los métodos cuya cognitive_complexity
  *     supera el umbral (por defecto 15). Es la DETECCIÓN local de métodos
@@ -81,6 +85,7 @@ public class ASTAnalyzer {
         if (args.length < 2) {
             System.err.println("Uso:");
             System.err.println("  java -jar ast-analyzer.jar <archivo.java> <linea|firma>");
+            System.err.println("  java -jar ast-analyzer.jar <archivo.java> --all");
             System.err.println("  java -jar ast-analyzer.jar scan <raiz_proyecto> [umbral]");
             System.exit(1);
         }
@@ -90,6 +95,11 @@ public class ASTAnalyzer {
 
         try {
             CompilationUnit cu = StaticJavaParser.parse(new FileInputStream(filePath));
+
+            if (anchor.equals(ALL_METHODS)) {
+                System.out.println(new Gson().toJson(analyzeAll(cu)));
+                return;
+            }
 
             Optional<CallableDeclaration<?>> method = isInteger(anchor)
                     ? findByLine(cu, Integer.parseInt(anchor))
@@ -246,6 +256,20 @@ public class ASTAnalyzer {
         } catch (Exception e) {
             System.err.println("[WARN] No se pudo analizar " + file + ": " + e.getMessage());
         }
+    }
+
+    /** Ancla que pide todos los métodos del fichero en lugar de uno. */
+    private static final String ALL_METHODS = "--all";
+
+    /** Métricas de todos los métodos con cuerpo del fichero, salvo los de clases anónimas o locales. */
+    private static List<MethodMetrics> analyzeAll(CompilationUnit cu) {
+        List<MethodMetrics> methods = new ArrayList<>();
+        for (CallableDeclaration<?> c : collectCallables(cu)) {
+            if (getBody(c).isPresent() && !isExcludedScope(c)) {
+                methods.add(analyzeMethod(c));
+            }
+        }
+        return methods;
     }
 
     /** Excluye directorios de build y control de versiones (target, .git, ...). */

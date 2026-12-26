@@ -1,7 +1,10 @@
+import hashlib
 import json
 import os
 import subprocess
 import sys
+from collections import OrderedDict
+from pathlib import Path
 
 import pandas as pd
 
@@ -71,6 +74,31 @@ def analyze_method(file_path: str, line: int) -> dict | None:
 def analyze_method_by_signature(file_path: str, signature: str) -> dict | None:
     """Analiza el método por signatura (estable ante refactors, cuando las líneas cambian)."""
     return _analyze_file(file_path, signature, f"{file_path} por signatura {signature}")
+
+
+# Métodos de los últimos ficheros analizados, por contenido: los candidatos de un método
+# comparten el mismo fichero de partida y no hace falta otra JVM para volver a medirlo.
+_methods_by_content: "OrderedDict[bytes, list[dict]]" = OrderedDict()
+_METHODS_CACHE_SIZE = 32
+
+
+def analyze_all_methods(file_path: str) -> list[dict] | None:
+    """Métricas de todos los métodos con cuerpo de un fichero, o None si no parsea.
+
+    No incluye los métodos de clases anónimas o locales: su complejidad ya cuenta en
+    el método que los contiene.
+    """
+    path = Path(file_path)
+    key = hashlib.sha256(path.read_bytes()).digest() if path.is_file() else None
+    if key in _methods_by_content:
+        _methods_by_content.move_to_end(key)
+        return _methods_by_content[key]
+    methods = _analyze_file(file_path, "--all", f"{file_path} (todos los métodos)")
+    if methods is not None:
+        _methods_by_content[key] = methods
+        while len(_methods_by_content) > _METHODS_CACHE_SIZE:
+            _methods_by_content.popitem(last=False)
+    return methods
 
 
 def scan_project_complex_methods(project_root: str, threshold: int = 15) -> pd.DataFrame:
