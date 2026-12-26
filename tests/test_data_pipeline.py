@@ -17,7 +17,7 @@ import data.build_refactor_dataset as training
 import main as detection
 import metrics_classifier as classifier
 from lib.techniques import TARGETS
-from tests.support import (FIXTURES, JAR, TempDirTestCase, captured_output, requires_java,
+from tests.support import (FIXTURES, TempDirTestCase, captured_output, requires_java,
                            rmtree)
 
 

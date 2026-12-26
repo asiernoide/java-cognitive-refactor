@@ -18,6 +18,7 @@ Diferencias con el bucle:
 
 - El azar depende solo de la semilla (`--seed`, 42 por defecto) y del método, igual que en el bucle: el resultado es reproducible y no cambia con el orden ni con el reparto entre workers.
 - Si una pareja (método, técnica) tiene varios candidatos en el log porque el método se reprocesó, vale el último.
+- En los logs con varios refactors por método (`REFACTOR_MAX_STEPS` > 1), solo usa los candidatos del primer paso.
 - No aplica el límite opcional de ciclomática (`REFACTOR_MAX_CYCLO_DELTA_PCT`), desactivado en las ejecuciones de λ.
 
 ## Bases fijas

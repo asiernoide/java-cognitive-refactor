@@ -172,6 +172,18 @@ class StrategyComparisonTests(unittest.TestCase):
         self.assertEqual(table["Usan Otra"], [0, 1])
         self.assertEqual(table["Usan alguna técnica recomendada (% de aceptados)"], [100.0, 50.0])
 
+    def test_steps(self):
+        single = self.log("recommended", (EXTRACT, 18, {"chosen_max_cc": 16}))
+        steps = self.log("recommended", (EXTRACT, 17, {"chosen_max_cc": 9, "steps": 2,
+                                                       "techniques": [EXTRACT, COLLAPSE]}))
+        steps[0]["max_steps"] = 3
+        table = {row[0]: row[1:] for row in strategy_comparison.comparison_table(["1", "3"], [single, steps])[1]}
+        self.assertEqual(table["Refactors por método, como máximo"], [1, 3])
+        self.assertEqual(table["Pasos aplicados por método aceptado"], [1.0, 2.0])
+        self.assertEqual(table["Con CC ≤ 15 al final"], [0, 0])
+        self.assertEqual(table["Sin ningún método con CC > 15 al final (%)"], [0.0, 100.0])
+        self.assertEqual(table["Usan Colapsar if con &&"], [0, 1])
+
     def test_declared_techniques(self):
         collapse, filter_map, reduce = TARGETS[1], TARGETS[3], TARGETS[4]
         for text, expected in {
@@ -181,6 +193,7 @@ class StrategyComparisonTests(unittest.TestCase):
             "Stream filter/map": {filter_map}, "stream().filter().map()": {filter_map},
             "Replace loop with stream map": {MAP}, "Stream reduction": {reduce},
             "Replace loop with streams": {"Streams"}, "Guard Clauses to reduce nesting": {"Guard clauses"},
+            "refactor_extract_method, refactor_lambda_reduce": {EXTRACT, reduce},
             "Early return": {"Guard clauses"}, "Replace switch with map lookup": {"Otra"}, "Switch expression": {"Otra"}, "": {"Otra"},
         }.items():
             with self.subTest(text=text):

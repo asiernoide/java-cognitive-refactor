@@ -89,8 +89,12 @@ class Config:
         "por método y técnica)", _one_of("batch", "stream"))
     strategy: str = _setting(
         "REFACTOR_STRATEGY", "recommended", "`recommended` (el LLM aplica las técnicas recomendadas) o "
-        "`baseline` (elige él cómo refactorizar, con el mismo número de candidatos)",
-        _one_of("recommended", "baseline"))
+        "`baseline` (elige él cómo refactorizar, con el mismo número de candidatos) o `combined` "
+        "(un candidato con varias técnicas)", _one_of("recommended", "baseline", "combined"))
+    max_steps: int = _setting(
+        "REFACTOR_MAX_STEPS", "1", "Refactors encadenados por método: con más de 1, sigue mientras quede "
+        "código con CC > `CC_THRESHOLD` y mejore. Con `combined`, transformaciones de su única petición",
+        _positive)
     llm_concurrency: int = _setting(
         "REFACTOR_LLM_CONCURRENCY", "1", "Peticiones simultáneas al LLM dentro de un proyecto (con "
         "`run_parallel.py`, por worker)", _positive)

@@ -82,6 +82,10 @@ class DecisionTests(unittest.TestCase):
         log = LOG + [candidate(20, EM, (20, 5), 4, 5, ts="2026-09-10T11:00:00")]
         self.assertIn(20, by_line(rescoring.decisions_for(log, 1)))
 
+    def test_only_the_first_step_takes_part(self):
+        later = {**candidate(20, EM, (9, 5), 1, 1, ts="2026-09-10T11:00:00"), "step": 2}
+        self.assertEqual(rescoring.method_candidates(LOG + [later]), rescoring.method_candidates(LOG))
+
 
 class FixedBaseTests(unittest.TestCase):
     def setUp(self):

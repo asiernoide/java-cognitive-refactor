@@ -1,6 +1,7 @@
 """
 Compara estrategias de refactorización ejecutadas sobre los mismos métodos: técnicas
-recomendadas frente a dejar que el LLM elija (`REFACTOR_STRATEGY=baseline`).
+recomendadas, dejar que el LLM elija, varios pasos o varias técnicas en una petición
+(`REFACTOR_STRATEGY` y `REFACTOR_MAX_STEPS`, ver docs/refactoring-strategies.md).
 
 La primera columna es la referencia. Todas las filas salvo las de coste usan solo los métodos
 que están en todos los logs; las de coste suman todas las llamadas de cada log.
@@ -20,10 +21,10 @@ from statistics import mean
 from lib import refactor_log
 from lib.refactor_log import LLM_CALL
 from lib.run_variability import outcomes
-from lib.techniques import NAMES, is_alternative
+from lib.techniques import NAMES, is_free
 
 OTHER = "Otra"
-# Cómo reconocer una técnica en la descripción libre que da el LLM en el baseline
+# Cómo reconocer una técnica en la descripción libre que da el LLM
 _DECLARED = [
     ("refactor_extract_method", r"extract\w*[\s-]+(\w+[\s-]+)?(method|function|helper)|helper method|decompos"),
     ("refactor_collapse_ifs_with_and",
@@ -39,7 +40,7 @@ _LOOP_TO_STREAM = r"\bstreams?\b|\blambdas?\b"
 def declared_techniques(text: str | None) -> set[str]:
     """Técnicas que menciona la descripción del LLM: nuestras columnas `refactor_*`,
     "Guard clauses", "Streams" (sin decir cuál de los tres patrones) u OTHER."""
-    text = (text or "").lower()
+    text = (text or "").lower().replace("_", " ")
     found = {technique for technique, pattern in _DECLARED if re.search(pattern, text)}
     if "refactor_lambda_filter_map" in found:
         found.discard("refactor_lambda_map")
@@ -49,10 +50,11 @@ def declared_techniques(text: str | None) -> set[str]:
 
 
 def techniques_used(outcome: dict) -> set[str]:
-    """Técnicas del refactor aplicado: la recomendada o las que declara el LLM."""
-    if is_alternative(outcome["technique"]):
+    """Técnicas aplicadas a un método: las recomendadas (de todos los pasos) o las que declara
+    el LLM."""
+    if is_free(outcome["technique"]):
         return declared_techniques(outcome["decision"].get("declared_technique"))
-    return {outcome["technique"]}
+    return set(outcome["decision"].get("techniques") or [outcome["technique"]])
 
 
 def summarize(entries: list[dict], results: dict, reference: dict, cc_threshold: int) -> dict:
@@ -66,10 +68,15 @@ def summarize(entries: list[dict], results: dict, reference: dict, cc_threshold:
     average = lambda key: float(mean(values)) if (
         values := [r[key] for r in results.values() if r[key] is not None]) else None
     differences = [r["delta_cc"] - reference[k]["delta_cc"] for k, r in results.items()]
-    free = [r for r in accepted if is_alternative(r["technique"])]
+    free = [r for r in accepted if is_free(r["technique"])]
     matching = [bool(techniques_used(r) & set(r["decision"].get("recommended") or ())) for r in free]
+    config = refactor_log.last_run_config(entries) or {}
+    # Los logs anteriores no guardan el método con más CC de cada refactor
+    clean = [r["max_cc"] <= cc_threshold for r in results.values() if r["max_cc"] is not None]
     return {
-        "strategy": (refactor_log.last_run_config(entries) or {}).get("strategy") or "recommended",
+        "strategy": config.get("strategy") or "recommended", "max_steps": config.get("max_steps") or 1,
+        "steps": float(mean(r["decision"].get("steps") or 1 for r in accepted)) if accepted else None,
+        "clean_pct": 100.0 * mean(clean) if len(clean) == len(results) else None,
         "methods": len(results),
         "candidates": float(mean(len(r["tried"]) for r in results.values())),
         "accepted": len(accepted), "accepted_pct": 100.0 * len(accepted) / len(results),
@@ -94,13 +101,15 @@ def comparison_table(labels: list[str], logs: list[list[dict]], cc_threshold: in
     runs = [{k: r[k] for k in common} for r in runs]
     columns = [summarize(entries, r, runs[0], cc_threshold) for entries, r in zip(logs, runs)]
     rows = [
-        ("strategy", "Estrategia"), ("methods", "Métodos en común"),
+        ("strategy", "Estrategia"), ("max_steps", "Refactors por método, como máximo"), ("methods", "Métodos en común"),
         ("candidates", "Candidatos distintos por método"),
         ("accepted", "Aceptados"), ("accepted_pct", "Aceptados (%)"),
+        ("steps", "Pasos aplicados por método aceptado"),
         ("base_cc", "CC media inicial"), ("final_cc", "CC media final"),
         ("base_cyclo", "Ciclomática media inicial"), ("final_cyclo", "Ciclomática media final"),
         ("delta_cc", "Σ ΔCC"),
         ("resolved", f"Con CC ≤ {cc_threshold} al final"), ("resolved_pct", f"Con CC ≤ {cc_threshold} al final (%)"),
+        ("clean_pct", f"Sin ningún método con CC > {cc_threshold} al final (%)"),
         ("better", f"Métodos con más ΔCC que {labels[0]}"), ("worse", f"Métodos con menos ΔCC que {labels[0]}"),
         ("calls", "Llamadas al LLM (log entero)"), ("prompt_tokens", "Tokens de entrada (log entero)"),
         ("completion_tokens", "Tokens de salida (log entero)"), ("tokens", "Tokens totales (log entero)"),

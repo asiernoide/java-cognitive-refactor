@@ -34,6 +34,7 @@ PROJECT = "proj"
 MAP = "refactor_lambda_map"
 FILTER_MAP = "refactor_lambda_filter_map"
 EXTRACT = "refactor_extract_method"
+COLLAPSE = "refactor_collapse_ifs_with_and"
 ACCEPTED = "kept"
 
 # ---------------------------------------------------------------------------
@@ -98,6 +99,28 @@ FAKE_EXTRACT = ("""public int countPositive(List<List<Integer>> rows) {
     return count;
 }"""])
 
+# El mismo método en dos pasos: 6 -> 1 + 3 al extraer y, después, 3 -> 2 en el extraído.
+EXTRACT_FIRST = ("""public int countPositive(List<List<Integer>> rows) {
+    int count = 0;
+    for (List<Integer> row : rows) {
+        count += countRow(row);
+    }
+    return count;
+}""", ["""private int countRow(List<Integer> row) {
+    if (row != null) {
+        if (row.size() > 0) {
+            return 1;
+        }
+    }
+    return 0;
+}"""])
+COLLAPSE_NEXT = """private int countRow(List<Integer> row) {
+    if (row != null && row.size() > 0) {
+        return 1;
+    }
+    return 0;
+}"""
+
 HTTP_500 = object()  # marca: el LLM responde con un error de servidor
 
 
@@ -114,7 +137,7 @@ class FakeRefactorLLM:
     """Responder del servidor falso que actúa como un LLM refactorizador.
 
     `rewrite(call)` devuelve el método nuevo (str), una tupla (método, [extraídos]),
-    None (respuesta inútil) o HTTP_500. En el baseline, la tupla lleva además la técnica que
+    None (respuesta inútil) o HTTP_500. Si elige el LLM, la tupla lleva además la técnica que
     dice haber usado. Solo se apoya en lo que cualquier versión del
     bucle tiene que enviar: el código del método o, en lotes, un JSON con `methods`.
     """
@@ -129,8 +152,8 @@ class FakeRefactorLLM:
         batch = batch_payload(user)
         if batch is not None:
             return self._batch(batch)
-        baseline = '"technique" (a short' in request["messages"][0]["content"]
-        technique = EXTRACT if "response_format" in request and not baseline else None
+        free = '"technique" (a short' in request["messages"][0]["content"]   # elige el LLM
+        technique = EXTRACT if "response_format" in request and not free else None
         out = self.rewrite(self._record("single", method_name(java_source(user)), technique,
                                         previous_error(user)))
         if out is HTTP_500:
@@ -138,7 +161,7 @@ class FakeRefactorLLM:
         if out is None:
             return "Lo siento, no puedo ayudarte con este método."
         main, new, *declared = out if isinstance(out, tuple) else (out, [])
-        if technique or baseline:
+        if technique or free:
             return json.dumps({"main_method": main, "new_methods": new,
                                **({"technique": declared[0]} if declared else {})})
         return main
@@ -149,7 +172,7 @@ class FakeRefactorLLM:
         refactors = []
         for m in batch["methods"]:
             slot = "alternative" if "alternatives" in m else "technique"
-            for technique in m[slot + "s"]:
+            for technique in ["combined"] if "max_refactorings" in m else m[slot + "s"]:
                 call = self._record("batch", method_name(m["signature"]), technique,
                                     m.get("errors", {}).get(technique))
                 out = self.rewrite(call)
@@ -158,8 +181,9 @@ class FakeRefactorLLM:
                 if out is None:
                     continue
                 main, new, *declared = out if isinstance(out, tuple) else (out, [])
-                refactors.append({"id": m["id"], slot: technique, "main_method": main, "new_methods": new,
-                                  **({"technique": declared[0]} if declared else {})})
+                refactors.append({"id": m["id"], **({slot: technique} if technique != "combined" else {}),
+                                  "main_method": main,
+                                  "new_methods": new, **({"technique": declared[0]} if declared else {})})
         return json.dumps({"refactors": refactors})
 
     def _record(self, kind, method, technique, error):
@@ -879,6 +903,99 @@ class BaselineTests(HarnessMixin, TempDirTestCase):
         run.run(REFACTOR_STRATEGY="baseline")
         with self.assertRaisesRegex(SystemExit, "estrategia: baseline en el log, recommended ahora"):
             run.run()
+
+
+@requires_java
+@requires_git
+class StepsTests(HarnessMixin, TempDirTestCase):
+    """REFACTOR_MAX_STEPS: seguir mientras quede código complejo, o pedirlo todo de una vez (#29)."""
+
+    @staticmethod
+    def rewrite(call):
+        return COLLAPSE_NEXT if call.method == "countRow" else EXTRACT_FIRST
+
+    def test_it_continues_with_the_extracted_method(self):
+        for mode in ("batch", "stream"):
+            with self.subTest(mode=mode):
+                run = self.harness(self.rewrite, {"countPositive": [EXTRACT]})
+                run.run(mode=mode, CC_THRESHOLD=2, REFACTOR_MAX_STEPS=5)
+                self.assertEqual([c.method for c in run.llm.calls], ["countPositive", "countRow"])
+                [decision] = run.events("decision")
+                self.assertEqual({k: decision[k] for k in ("status", "technique", "steps", "techniques", "base_cc",
+                                                           "chosen_cc", "chosen_max_cc", "chosen_cyclo", "score")},
+                                 {"status": ACCEPTED, "technique": EXTRACT, "steps": 2,
+                                  "techniques": [EXTRACT, COLLAPSE], "base_cc": 6, "chosen_cc": 3,
+                                  "chosen_max_cc": 2, "chosen_cyclo": 5, "score": 2.0})
+                first, second = run.events("candidate")
+                self.assertNotIn("step", first)
+                self.assertEqual((second["step"], second["target"], second["base_cc"], second["candidate_cc"]),
+                                 (2, "countRow(List<Integer>)", 3, 2))
+                self.assertEqual(second["signature"], first["signature"])
+                self.assertEqual([e.get("step") for e in run.events("llm_call")], [None, 2])
+                # un solo commit con los dos pasos
+                [subject] = run.refactor_commits()
+                self.assertIn("refactor: extract_method+collapse_ifs_with_and CC 6->3 ", subject)
+                self.assertIn("row != null && row.size() > 0", run.work_text())
+
+    def test_it_stops_at_the_threshold_the_limit_or_without_improvement(self):
+        same = EXTRACT_FIRST[1][0]
+        for name, settings, helper, calls in (
+                ("ya no hay código complejo", {"CC_THRESHOLD": 3, "REFACTOR_MAX_STEPS": 5}, COLLAPSE_NEXT, 1),
+                ("límite de pasos", {"CC_THRESHOLD": 2, "REFACTOR_MAX_STEPS": 1}, COLLAPSE_NEXT, 1),
+                ("el paso no mejora", {"CC_THRESHOLD": 2, "REFACTOR_MAX_STEPS": 5}, same, 2)):
+            with self.subTest(name):
+                run = self.harness(lambda call: helper if call.method == "countRow" else EXTRACT_FIRST,
+                                   {"countPositive": [EXTRACT]})
+                run.run(**settings)
+                self.assertEqual(len(run.llm.calls), calls)
+                [decision] = run.events("decision")
+                self.assertEqual((decision["chosen_cc"], decision.get("steps", 1)), (4, 1))
+                self.assertEqual([e["kept"] for e in run.events("candidate")], [True, False][:calls])
+                self.assertEqual(len(run.refactor_commits()), 1)
+
+    def test_the_cyclomatic_limit_applies_to_the_whole_method(self):
+        """Ciclomática 4 -> 5 en el primer paso y -> 6 en el segundo: +50 % sobre el original,
+        aunque solo sea un +33 % del método extraído."""
+        longer = COLLAPSE_NEXT.replace("row.size() > 0", "row.size() > 0 && row.size() < 99")
+        for limit, steps in ((40, 1), (60, 2)):
+            with self.subTest(limit=limit):
+                run = self.harness(lambda call: longer if call.method == "countRow" else EXTRACT_FIRST,
+                                   {"countPositive": [EXTRACT]})
+                run.run(CC_THRESHOLD=2, REFACTOR_MAX_STEPS=2, REFACTOR_CYCLO_PENALTY=0,
+                        REFACTOR_MAX_CYCLO_DELTA_PCT=limit)
+                self.assertEqual(run.events("decision")[0]["steps"], steps)
+
+    def test_a_step_that_no_longer_fits_is_left_out(self):
+        """Otro método del fichero ha añadido entretanto un método con el mismo nombre."""
+        filled = "private int isNonEmpty(List<Integer> row) { return row != null && row.size() > 0 ? 1 : 0; }"
+
+        def rewrite(call):
+            if call.method == "countNonEmpty":
+                return REAL_EXTRACT
+            if call.method == "countRow":
+                return "private int countRow(List<Integer> row) { return isNonEmpty(row); }\n" + filled
+            return EXTRACT_FIRST
+
+        run = self.harness(rewrite, {"countNonEmpty": [EXTRACT], "countPositive": [EXTRACT]})
+        run.run(mode="batch", CC_THRESHOLD=2, REFACTOR_MAX_STEPS=5, REFACTOR_CYCLO_PENALTY=0)
+        _first, decision = run.events("decision")
+        self.assertEqual((decision["status"], decision["steps"], decision["chosen_cc"]), (ACCEPTED, 1, 4))
+        self.assertEqual(run.work_text().count("int isNonEmpty("), 1)
+
+    def test_combined_asks_once_for_every_technique(self):
+        both = EXTRACT_FIRST[0], [COLLAPSE_NEXT], "extract_method, collapse_ifs_with_and"
+        for mode in ("batch", "stream"):
+            with self.subTest(mode=mode):
+                run = self.harness(lambda call: both, {"countPositive": [EXTRACT, COLLAPSE]})
+                run.run(mode=mode, CC_THRESHOLD=1, REFACTOR_MAX_STEPS=3, REFACTOR_STRATEGY="combined")
+                self.assertEqual(len(run.llm.calls), 1)
+                sent = json.dumps(run.server.requests[-1]["json"]["messages"]).lower()
+                for expected in ("extract", "collapse", "3"):
+                    self.assertIn(expected, sent)
+                [decision] = run.events("decision")
+                self.assertEqual((decision["technique"], decision["declared_technique"], decision["chosen_cc"],
+                                  decision["recommended"]), ("combined", both[2], 3, [EXTRACT, COLLAPSE]))
+                self.assertIn("refactor: combined CC 6->3 ", run.refactor_commits()[0])
 
 
 @requires_java

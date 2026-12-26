@@ -53,6 +53,8 @@ def method_candidates(entries: list[dict]) -> dict[Key, dict]:
         key = method_key(e)
         if key is None or refactor_log.event_of(e) != CANDIDATE or e.get("valid") is not True:
             continue
+        if e.get("step", 1) > 1:
+            continue  # parte del código que dejó el paso anterior, que con otro λ sería otro
         m = methods.setdefault(key, {"candidates": {}})
         m["base_cc"] = int(e["base_cc"])
         m["base_cyclo"] = int(e["base_cyclo"])

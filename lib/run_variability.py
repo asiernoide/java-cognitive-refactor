@@ -30,9 +30,10 @@ def outcomes(entries: list[dict]) -> dict:
     valid, tried = defaultdict(set), defaultdict(set)
     for e in entries:
         if refactor_log.event_of(e) == CANDIDATE and method_key(e) is not None:
-            tried[method_key(e)].add(e.get("technique"))
+            candidate = (e.get("step", 1), e.get("technique"))
+            tried[method_key(e)].add(candidate)
             if e.get("valid") is True:
-                valid[method_key(e)].add(e.get("technique"))
+                valid[method_key(e)].add(candidate)
     result = {}
     for key, d in refactor_log.final_decisions(entries).items():
         if d.get("status") in ("no_technique", "no_file", "not_found"):
@@ -44,6 +45,7 @@ def outcomes(entries: list[dict]) -> dict:
             "technique": d.get("technique") if accepted else None,
             "base_cc": _number(d.get("base_cc")), "final_cc": _number(final["cc"]),
             "base_cyclo": _number(d.get("base_cyclo")), "final_cyclo": _number(final["cyclo"]),
+            "max_cc": _number(d.get("chosen_max_cc") if accepted else d.get("base_cc")),
             "delta_cc": int(d["base_cc"]) - int(final["cc"]) if accepted else 0,
             "valid": valid[key], "tried": tried[key], "decision": d}
     return result
