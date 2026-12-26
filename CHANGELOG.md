@@ -10,7 +10,7 @@ Desde la versión sin publicar, cada ejecución guarda en su log el commit y la 
 
 - **Análisis:** se leen los ficheros con sintaxis de Java 14 a 17, que antes se perdían (#5). Se corrigen las métricas de `if` anidados (#7, #8) y los patrones de bucle map, filter+map y reduce (#9, #10), de los que dependen las recomendaciones.
 - **CC de los candidatos:** se suma la de los métodos auxiliares de cualquier técnica, no solo de Extract Method (#1).
-- **Generación:** en batch se reintenta solo la técnica que falla, con su error (#14), y las respuestas truncadas se descartan (#11).
+- **Generación:** en batch se reintenta cada técnica que falla, con su error (#13), y las respuestas truncadas se descartan (#12).
 
 **No cambian los resultados**
 
