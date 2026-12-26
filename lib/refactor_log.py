@@ -228,6 +228,8 @@ REPORT_ROWS = [
 def _format(value, decimal: str) -> str:
     if value is None:
         return "—"
+    if isinstance(value, str):
+        return value
     if isinstance(value, list):  # λ de las cabeceras: tal cual, sin redondear
         return " / ".join(f"{v:g}".replace(".", decimal) for v in value)
     if isinstance(value, float):
@@ -235,43 +237,64 @@ def _format(value, decimal: str) -> str:
     return str(value)
 
 
-def report_rows(summaries: list[dict], decimal: str = ".") -> list[list[str]]:
+def report_rows(summaries: list[dict]) -> list[list]:
+    """Filas del informe: etiqueta y el valor (sin formatear) de cada log."""
     keys = set().union(*summaries) if summaries else set()
     threshold = summaries[0]["cc_threshold"] if summaries else 15
     rows = []
     for key, label in REPORT_ROWS:
         if key not in keys:
             continue
-        label = label.replace("umbral", str(threshold))
-        rows.append([label] + [_format(s.get(key), decimal) for s in summaries])
+        rows.append([label.replace("umbral", str(threshold))] + [s.get(key) for s in summaries])
     return rows
 
 
-def render(labels: list[str], summaries: list[dict], fmt: str = "text") -> str:
+def _tex(cell: str) -> str:
+    for plain, escaped in (("_", r"\_"), ("%", r"\%"), ("Σ", r"$\Sigma$"), ("Δ", r"$\Delta$"),
+                           ("≤", r"$\leq$"), ("λ", r"$\lambda$"), ("·", r"$\cdot$")):
+        cell = cell.replace(plain, escaped)
+    return cell
+
+
+def render_table(columns: list[str], rows: list[list], fmt: str = "text") -> str:
+    """Tabla de métricas (una fila por métrica, una columna por log o por λ).
+
+    `rows` = [etiqueta, valor, valor, ...]; los valores se formatean aquí: enteros tal
+    cual, reales con un decimal (coma decimal en LaTeX) y None como «—».
+    """
     if fmt == "csv":
         out = io.StringIO()
         writer = csv.writer(out, lineterminator="\n")
-        writer.writerow(["métrica", *labels])
-        writer.writerows(report_rows(summaries))
+        writer.writerow(["métrica", *columns])
+        writer.writerows([[r[0]] + [_format(v, ".") for v in r[1:]] for r in rows])
         return out.getvalue()
     if fmt == "latex":
-        def tex(cell: str) -> str:
-            for plain, escaped in (("_", r"\_"), ("%", r"\%"), ("Σ", r"$\Sigma$"),
-                                   ("Δ", r"$\Delta$"), ("≤", r"$\leq$"), ("λ", r"$\lambda$")):
-                cell = cell.replace(plain, escaped)
-            return cell
-
-        rows = [["Métrica", *labels]] + report_rows(summaries, decimal="{,}")
-        lines = [r"\begin{tabular}{l" + "r" * len(labels) + "}", r"\toprule",
-                 " & ".join(map(tex, rows[0])) + r" \\", r"\midrule"]
-        lines += [" & ".join(map(tex, r)) + r" \\" for r in rows[1:]]
+        table = [["Métrica", *columns]] + [[r[0]] + [_format(v, "{,}") for v in r[1:]]
+                                           for r in rows]
+        lines = [r"\begin{tabular}{l" + "r" * len(columns) + "}", r"\toprule",
+                 " & ".join(map(_tex, table[0])) + r" \\", r"\midrule"]
+        lines += [" & ".join(map(_tex, r)) + r" \\" for r in table[1:]]
         lines += [r"\bottomrule", r"\end{tabular}"]
         return "\n".join(lines) + "\n"
-    rows = [["", *labels]] + report_rows(summaries)
-    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    table = [["", *columns]] + [[r[0]] + [_format(v, ".") for v in r[1:]] for r in rows]
+    widths = [max(len(r[i]) for r in table) for i in range(len(table[0]))]
     return "\n".join(
         "  ".join(cell.ljust(widths[0]) if i == 0 else cell.rjust(widths[i])
-                  for i, cell in enumerate(r)) for r in rows) + "\n"
+                  for i, cell in enumerate(r)) for r in table) + "\n"
+
+
+def render(labels: list[str], summaries: list[dict], fmt: str = "text") -> str:
+    return render_table(labels, report_rows(summaries), fmt)
+
+
+def write_output(text: str, out: Path | None) -> None:
+    """Escribe en `out` o en la salida estándar (en UTF-8 también en Windows)."""
+    if out:
+        out.write_text(text, encoding="utf-8")
+        return
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.write(text)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -291,13 +314,7 @@ def main(argv: list[str] | None = None) -> None:
     logs = [read_log(p) for p in args.logs]
     reference = logs[0] if len(logs) > 1 else None
     summaries = [summarize(entries, args.cc_threshold, reference) for entries in logs]
-    text = render(labels, summaries, args.format)
-    if args.out:
-        args.out.write_text(text, encoding="utf-8")
-    else:
-        if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8")
-        sys.stdout.write(text)
+    write_output(render(labels, summaries, args.format), args.out)
 
 
 if __name__ == "__main__":

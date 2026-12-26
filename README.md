@@ -129,7 +129,16 @@ python -m lib.refactor_log data/refactor_log_lambda_0.jsonl data/refactor_log_la
 
 Una columna por log con los recuentos sin ambigüedad: candidatos válidos (filas y únicos por método–técnica), no válidos, llamadas y tokens del LLM, estado final de cada método, aceptados con CC ≤ umbral y Σ ΔCC / Σ ΔCyclo de los aceptados. Lee también los logs anteriores al esquema v2; las reglas de recuento están en [docs/log-schema.md](docs/log-schema.md#cómo-contar).
 
-### 7. Uso directo del analizador AST
+### 7. Comparar valores de λ sin llamar al LLM
+
+```bash
+python -m lib.lambda_rescoring --log data/refactor_log_lambda_0.jsonl --lambdas 0,0.5,1,2 \
+    [--observed 1=data/refactor_log_lambda_1.jsonl] [--format text|csv|latex]
+```
+
+Re-puntúa con cada λ los candidatos válidos de un solo log, con la misma regla que el bucle (`lib/scoring.py`), y da por λ los aceptados, ΔCC y ΔCyclo, y los métodos con CC ≤ 15 y la reducción de CC sobre bases fijas: todos los métodos del dataset, los elegibles y los aceptados. Detalles en [docs/lambda-rescoring.md](docs/lambda-rescoring.md).
+
+### 8. Uso directo del analizador AST
 
 ```bash
 # Escaneo de un proyecto: métodos con cognitive_complexity > umbral (15 por defecto)
@@ -168,6 +177,7 @@ Los tests comprueban **comportamiento observable**, no la implementación, para 
 | `test_analyzer.py` | El CLI del analizador: Cognitive Complexity según la especificación de SonarSource, ciclomática, métricas de `docs/ast-metrics.md`, búsqueda por línea/firma y modo `scan` |
 | `test_refactor_loop.py` | El bucle de principio a fin con un LLM simulado por HTTP, el JAR real y git: qué se aplica, qué se descarta, qué queda en el log, reanudación y modos stream/batch |
 | `test_refactor_log.py` | Lectura de logs v1 y v2 y el resumen `python -m lib.refactor_log` (cada candidato se cuenta una vez) |
+| `test_lambda_rescoring.py` | Re-puntuación de λ: la regla de selección con otros λ, desempates, bases fijas y comparación con una ejecución |
 | `test_llm_client.py` | El protocolo con un endpoint compatible con OpenAI (servidor local): SSE, reintentos, errores y JSON |
 | `test_data_pipeline.py` | `main.py` → agregado → dataset clasificado, y el dataset de entrenamiento |
 | `test_classifier.py` | Las reglas de `docs/labeler-script.md` e invariantes (máximo dos técnicas, determinismo) |
@@ -200,12 +210,13 @@ java-cognitive-refactor/
 ├── metrics_classifier.py    # Clasificador determinista (reglas sobre métricas)
 ├── refactor_loop.py         # Bucle de refactorización con LLM
 ├── run_parallel.py          # Lanzador paralelo del bucle (N workers)
-├── lib/                     # ast_analyzer.py · llm_client.py · workspace.py · progress_monitor.py · refactor_log.py
+├── lib/                     # ast_analyzer.py · llm_client.py · workspace.py · progress_monitor.py
+│                            # refactor_log.py · scoring.py · lambda_rescoring.py
 ├── ast-analyzer/            # Analizador Java (Maven + JavaParser) → .jar
 ├── data/                    # Scripts de agregación/dataset y salidas (CSV, logs)
 ├── analysis/                # Comparativa ML y gráficas de resultados
 ├── tests/                   # Tests (unittest) + fixtures Java; CI en .github/workflows/
-├── docs/                    # ast-metrics.md · labeler-script.md · log-schema.md · images/
+├── docs/                    # ast-metrics.md · labeler-script.md · log-schema.md · lambda-rescoring.md · images/
 ├── projects/                # (no versionado) proyectos Java a analizar
 ├── out/                     # (no versionado) copias de trabajo del refactor
 ├── requirements.txt
@@ -218,3 +229,4 @@ java-cognitive-refactor/
 - [docs/ast-metrics.md](docs/ast-metrics.md) — métricas estructurales que extrae el analizador por método.
 - [docs/labeler-script.md](docs/labeler-script.md) — reglas de activación y priorización del clasificador.
 - [docs/log-schema.md](docs/log-schema.md) — eventos del log del bucle, cómo contarlos y diferencias con los logs v1.
+- [docs/lambda-rescoring.md](docs/lambda-rescoring.md) — comparación de λ sobre un mismo conjunto de candidatos y bases fijas.

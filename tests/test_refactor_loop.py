@@ -21,7 +21,7 @@ from unittest import mock
 import pandas as pd
 
 import refactor_loop as rl
-from lib import refactor_log
+from lib import lambda_rescoring, refactor_log
 from tests.support import (FIXTURES, JAR, FakeLLMServer, Reply, TempDirTestCase,
                            captured_output, commit_subjects, is_clean, known_bug, line_of,
                            requires_git, requires_java, rmtree)
@@ -487,6 +487,17 @@ class ExtractMethodTests(SharedRunsTestCase):
         self.assertIn("private int isNonEmpty(List<Integer> row)", run.work_text())
         kept = [e for e in run.method_entries("countNonEmpty") if e.get("status") == ACCEPTED]
         self.assertEqual((kept[0]["base_cc"], kept[0]["chosen_cc"]), (6, 3))
+
+    def test_rescoring_a_log_reproduces_a_run_with_another_lambda(self):
+        def accepted(run, penalty):
+            return {run.lines[k[2]] for k in lambda_rescoring.decisions_for(run.entries(), penalty)}
+
+        def applied(run):
+            return {name for name in run.lines.values() if run.status(name) == ACCEPTED}
+
+        self.assertEqual(accepted(self.lenient, 1), applied(self.lenient))
+        self.assertEqual(accepted(self.lenient, 5), applied(self.strict))
+        self.assertEqual(accepted(self.strict, 1), {"countNonEmpty"})
 
     def test_the_cyclomatic_penalty_can_reject_a_refactor(self):
         self.assertEqual(self.strict.status("countNonEmpty"), "keep_original")
