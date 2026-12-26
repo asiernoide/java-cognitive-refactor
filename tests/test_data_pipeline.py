@@ -41,13 +41,11 @@ class DetectionPipelineTests(unittest.TestCase):
         broken = projects / "alpha" / "src" / "main" / "java" / "Broken.java"
         broken.write_text("class Broken { void m( {", encoding="utf-8")
         with contextlib.ExitStack() as stack:
-            for target, name, value in [
-                (detection, "PROJECTS_DIR", str(projects)), (detection, "DATA_DIR", str(cls.data)),
-                (detection, "CC_THRESHOLD", cls.THRESHOLD), (detection.ast, "JAVA_ANALYZER_JAR", str(JAR)),
-                (aggregate, "DATA_DIR", cls.data), (classifier, "DATA_DIR", cls.data),
-                (classifier, "OUTPUT_DIR", cls.output),
-            ]:
-                stack.enter_context(mock.patch.object(target, name, value))
+            # Los tres scripts comparten la configuración: basta con las variables de entorno
+            stack.enter_context(mock.patch.dict("os.environ", {
+                "PROJECTS_DIR": str(projects), "DATA_DIR": str(cls.data),
+                "CC_THRESHOLD": str(cls.THRESHOLD),
+                "CLASSIFIED_DATASET": str(cls.output / "aggregated_method_data_metrics_labels.csv")}))
             cls.log = stack.enter_context(captured_output())
             detection.main()
             aggregate.main()
@@ -97,7 +95,7 @@ class TrainingDatasetTests(TempDirTestCase):
         log.write_text("\n".join(json.dumps(e) for e in log_entries) + "\n", encoding="utf-8")
         out = self.tmp / "training.csv"
         argv = ["build_refactor_dataset.py", "--log", str(log), "--out", str(out)]
-        with mock.patch.object(training, "DATA_DIR", self.tmp), \
+        with mock.patch.dict("os.environ", {"DATA_DIR": str(self.tmp)}), \
                 mock.patch.object(sys, "argv", argv), captured_output():
             training.main()
         return pd.read_csv(out)

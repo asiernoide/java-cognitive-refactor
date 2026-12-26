@@ -17,7 +17,9 @@ from pathlib import Path
 
 import pandas as pd
 
-JAVA_ANALYZER_JAR = "ast-analyzer/ast-analyzer.jar"
+from lib import config
+
+JAVA_ANALYZER_JAR = str(config.JAR_PATH)
 FILE_TIMEOUT = 120    # segundos para un fichero
 SCAN_TIMEOUT = 3600   # segundos para un proyecto entero
 

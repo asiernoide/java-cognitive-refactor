@@ -5,18 +5,17 @@ metricas estructurales del CSV (sin leer codigo fuente).
 Uso:
     python metrics_classifier.py
 
-Entrada:  data/aggregated_method_data.csv (con columna `project`)
-Salida:   analysis/output/aggregated_method_data_metrics_labels.csv, con las
+Entrada:  DATA_DIR/aggregated_method_data.csv (con columna `project`)
+Salida:   CLASSIFIED_DATASET (por defecto
+          analysis/output/aggregated_method_data_metrics_labels.csv), con las
           recomendaciones en las 5 columnas refactor_* (1/0), que es lo que
           consume refactor_loop.py
 """
 
 import pandas as pd
-from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-OUTPUT_DIR = BASE_DIR / "analysis" / "output"
+from lib import config
+
 TARGETS = [
     "refactor_extract_method",
     "refactor_collapse_ifs_with_and",
@@ -91,7 +90,8 @@ def classify_from_metrics(row: pd.Series) -> dict[str, int]:
 
 
 def main() -> None:
-    df = pd.read_csv(DATA_DIR / "aggregated_method_data.csv")
+    cfg = config.load()
+    df = pd.read_csv(cfg.data_dir / "aggregated_method_data.csv")
 
     # Etiquetas de referencia (si el agregado ya las trae) para la comparativa.
     reference = df[TARGETS].copy() if all(t in df.columns for t in TARGETS) else None
@@ -101,9 +101,9 @@ def main() -> None:
     for t in TARGETS:
         df[t] = preds[t]
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    df.to_csv(OUTPUT_DIR / "aggregated_method_data_metrics_labels.csv", index=False)
-    print("CSV guardado: analysis/output/aggregated_method_data_metrics_labels.csv")
+    cfg.classified_dataset.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(cfg.classified_dataset, index=False)
+    print(f"CSV guardado: {cfg.classified_dataset}")
 
     # ── Comparar con etiquetas de referencia, si el CSV de entrada las traía ──
     if reference is not None:

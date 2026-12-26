@@ -15,11 +15,7 @@ Log: una línea JSON por evento (run_config, llm_call, candidate, filter, decisi
 tests); el esquema está en docs/log-schema.md y `python -m lib.refactor_log LOG`
 resume un log sin contar dos veces los candidatos.
 
-Config (.env):
-    WORK_DIR, CC_THRESHOLD, REFACTOR_CYCLO_PENALTY (λ),
-    REFACTOR_MAX_CYCLO_DELTA_PCT, REFACTOR_SEED, REFACTOR_MAX_TOKENS,
-    REFACTOR_MODE, REFACTOR_BATCH_MAX_TOKENS, REFACTOR_BATCH_TIMEOUT,
-    REFACTOR_BATCH_RETRIES, REFACTOR_RUN_TESTS, SHOW_TERMINAL, LLM_* (ver README)
+Config (.env): variables REFACTOR_*, LLM_* y de rutas, definidas en lib/config.py.
 
 Uso:
     python refactor_loop.py [--project X] [--limit N] [--dry-run]
@@ -30,7 +26,6 @@ Uso:
 
 import argparse
 import json
-import os
 import random
 import re
 import subprocess
@@ -39,40 +34,31 @@ import time
 from pathlib import Path
 
 import pandas as pd
-from dotenv import load_dotenv
 
 from lib import ast_analyzer as ast
 from lib import candidates as cand
-from lib import llm_client, progress_monitor, refactor_log, scoring, workspace
+from lib import config, llm_client, progress_monitor, refactor_log, scoring, workspace
 from lib.refactor_log import CANDIDATE, DECISION, FILTER, LLM_CALL, RUN_CONFIG, TESTS
 
-load_dotenv()
-
-DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
-PROJECTS_DIR = os.getenv("PROJECTS_DIR", "projects")
-WORK_DIR = os.getenv("WORK_DIR", "out")
-CC_THRESHOLD = int(os.getenv("CC_THRESHOLD", "15"))
-CYCLO_PENALTY = float(os.getenv("REFACTOR_CYCLO_PENALTY", "1"))
-MAX_CYCLO_DELTA_PCT = float(os.getenv("REFACTOR_MAX_CYCLO_DELTA_PCT", "0"))
-SEED = int(os.getenv("REFACTOR_SEED", "42"))
-REFACTOR_MAX_TOKENS = int(os.getenv("REFACTOR_MAX_TOKENS", "24000"))
-RUN_TESTS = os.getenv("REFACTOR_RUN_TESTS", "never")
-REFACTOR_MODE = os.getenv("REFACTOR_MODE", "stream")  # stream | batch
-REFACTOR_BATCH_MAX_TOKENS = int(os.getenv("REFACTOR_BATCH_MAX_TOKENS", "100000"))
-REFACTOR_BATCH_TIMEOUT = int(os.getenv("REFACTOR_BATCH_TIMEOUT", "600"))  # guardia mínima, adaptativa
-REFACTOR_BATCH_RETRIES = int(os.getenv("REFACTOR_BATCH_RETRIES", "2"))
-# Deadline para una generación individual en modo stream (una técnica), por si el
-# método es grande. El corte por stream silencioso lo aplica LLM_STALL_TIMEOUT.
-REFACTOR_STREAM_TIMEOUT = int(os.getenv("REFACTOR_STREAM_TIMEOUT", "1800"))
-# Último recurso: reintentar en modo stream (una llamada por método/técnica) los
-# métodos que agotan los reintentos de batch.
-REFACTOR_STREAM_FALLBACK = os.getenv("REFACTOR_STREAM_FALLBACK", "1").strip().lower() \
-    in ("1", "true", "yes", "on")
-# Límites por llamada batch: nº de métodos y tokens de SALIDA estimados. Si se
-# superan, el JSON del modelo se trunca (respuesta vacía/incompleta), así que el
-# lote se trocea antes de llamar.
-REFACTOR_BATCH_MAX_METHODS = int(os.getenv("REFACTOR_BATCH_MAX_METHODS", "3"))
-REFACTOR_BATCH_OUTPUT_BUDGET = int(os.getenv("REFACTOR_BATCH_OUTPUT_BUDGET", "6000"))
+_cfg = config.load()
+DATA_DIR = _cfg.data_dir
+PROJECTS_DIR = _cfg.projects_dir
+WORK_DIR = _cfg.work_dir
+CC_THRESHOLD = _cfg.cc_threshold
+CYCLO_PENALTY = _cfg.cyclo_penalty
+MAX_CYCLO_DELTA_PCT = _cfg.max_cyclo_delta_pct
+SEED = _cfg.seed
+REFACTOR_MAX_TOKENS = _cfg.max_tokens
+RUN_TESTS = _cfg.run_tests
+REFACTOR_MODE = _cfg.mode
+REFACTOR_BATCH_MAX_TOKENS = _cfg.batch_max_tokens
+REFACTOR_BATCH_TIMEOUT = _cfg.batch_timeout
+REFACTOR_BATCH_RETRIES = _cfg.batch_retries
+REFACTOR_STREAM_TIMEOUT = _cfg.stream_timeout
+REFACTOR_STREAM_FALLBACK = _cfg.stream_fallback
+# Si se superan, el JSON del modelo se trunca, así que el lote se trocea antes de llamar.
+REFACTOR_BATCH_MAX_METHODS = _cfg.batch_max_methods
+REFACTOR_BATCH_OUTPUT_BUDGET = _cfg.batch_output_budget
 
 TARGETS = [
     "refactor_extract_method",
@@ -161,10 +147,7 @@ LOG_PATH = refactor_log.log_path(DATA_DIR)
 DRY_RUN = False  # --dry-run: las entradas del log se marcan y no cuentan al reanudar
 # Dataset clasificado (main.py -> aggregate_method_data.py -> metrics_classifier.py):
 # es la fuente del bucle; incluye la columna `project` y las técnicas `refactor_*`.
-CLASSIFIED_DATASET = (
-    Path(__file__).resolve().parent / "analysis" / "output"
-    / "aggregated_method_data_metrics_labels.csv"
-)
+CLASSIFIED_DATASET = _cfg.classified_dataset
 
 
 # ---------------------------------------------------------------------------

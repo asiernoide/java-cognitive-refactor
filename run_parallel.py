@@ -22,38 +22,22 @@ import uuid
 from pathlib import Path
 
 import pandas as pd
-from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from lib import ast_analyzer, progress_monitor, refactor_log  # noqa: E402
-
-load_dotenv()
+from lib import ast_analyzer, config, progress_monitor, refactor_log  # noqa: E402
 
 
-def resolve_dir(env_name: str, default: str) -> Path:
-    """Directorio de configuración (DATA_DIR/PROJECTS_DIR), relativo al repo si
-    no es absoluto; así el reparto de workers respeta el .env igual que el bucle."""
-    path = Path(os.getenv(env_name, default))
-    return path if path.is_absolute() else ROOT / path
-
-
-DATA = resolve_dir("DATA_DIR", "data")
-PROJECTS = resolve_dir("PROJECTS_DIR", "projects")
-MAIN_LOG = refactor_log.log_path(DATA)
-CLASSIFIED_DATASET = ROOT / "analysis" / "output" / "aggregated_method_data_metrics_labels.csv"
-
-
-def labelled_methods() -> dict[str, int]:
+def labelled_methods(classified_dataset: Path) -> dict[str, int]:
     """Métodos con alguna técnica recomendada de cada proyecto (vacío si no hay dataset)."""
-    if not CLASSIFIED_DATASET.is_file():
+    if not classified_dataset.is_file():
         return {}
-    dataset = pd.read_csv(CLASSIFIED_DATASET)
+    dataset = pd.read_csv(classified_dataset)
     labelled = dataset[dataset.filter(regex="^refactor_").sum(axis=1) > 0]
     return labelled["project"].value_counts().to_dict()
 
 
-def project_groups(workers: int, selected: set[str] | None = None,
+def project_groups(projects_dir: Path, workers: int, selected: set[str] | None = None,
                    weights: dict[str, int] | None = None) -> list[list[str]]:
     """Reparte los proyectos (o solo `selected`) entre los workers.
 
@@ -61,7 +45,7 @@ def project_groups(workers: int, selected: set[str] | None = None,
     lleve. Un proyecto no se divide, así que uno muy grande marca la duración mínima.
     """
     weights = weights or {}
-    projects = sorted(p.name for p in PROJECTS.iterdir()
+    projects = sorted(p.name for p in projects_dir.iterdir()
                       if p.is_dir() and (selected is None or p.name in selected))
     groups: list[list[str]] = [[] for _ in range(workers)]
     for p in sorted(projects, key=lambda p: -weights.get(p, 0)):
@@ -70,9 +54,8 @@ def project_groups(workers: int, selected: set[str] | None = None,
     return [sorted(g) for g in groups if g]
 
 
-def merge_worker_logs(main_log: Path | None = None) -> int:
+def merge_worker_logs(main_log: Path) -> int:
     """Fusiona los logs de worker en el principal y los borra; devuelve nº de entradas."""
-    main_log = main_log or MAIN_LOG
     worker_logs = refactor_log.worker_logs(main_log)
     if not worker_logs:
         return 0
@@ -103,8 +86,8 @@ def check_config(args, log: Path, selected: set[str] | None) -> None:
 
     settings = argparse.Namespace(run_id=args.run_id, project=args.projects,
                                   limit=args.limit, dry_run=args.dry_run)
-    config = refactor_loop.run_config(refactor_loop.llm_client.LLMClient(), settings)
-    conflict = refactor_loop.check_resume_config(log, config, selected, args.fresh)
+    current = refactor_loop.run_config(refactor_loop.llm_client.LLMClient(), settings)
+    conflict = refactor_loop.check_resume_config(log, current, selected, args.fresh)
     if conflict:
         sys.exit(f"ERROR: {conflict}")
 
@@ -127,7 +110,8 @@ def main():
     parser.add_argument("--resume",
                         help="Fichero con los métodos ya hechos (def: el log de la ejecución)")
     args = parser.parse_args()
-    main_log = refactor_log.log_path(DATA, args.run_id) if args.run_id else MAIN_LOG
+    cfg = config.load()
+    main_log = refactor_log.log_path(cfg.data_dir, args.run_id)
     selected = set(args.projects.split(",")) if args.projects else None
 
     try:
@@ -144,8 +128,8 @@ def main():
     elif merged:
         print(f"[resume] fusionadas {merged} entradas de logs de worker anteriores")
 
-    weights = labelled_methods()
-    groups = project_groups(max(1, args.workers), selected, weights)
+    weights = labelled_methods(cfg.classified_dataset)
+    groups = project_groups(cfg.projects_dir, max(1, args.workers), selected, weights)
     if not groups:
         print("No hay proyectos que procesar.")
         return
@@ -156,7 +140,7 @@ def main():
               f"({sum(weights.get(p, 0) for p in g)} métodos con técnica)")
 
     # Panel de progreso en una consola aparte (si SHOW_TERMINAL=1)
-    progress_monitor.maybe_launch_terminal(DATA, main_log)
+    progress_monitor.maybe_launch_terminal(cfg.data_dir, main_log)
 
     procs = []
     for idx, group in enumerate(groups):

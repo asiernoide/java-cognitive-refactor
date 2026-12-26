@@ -156,10 +156,10 @@ class ClassifierScriptTests(TempDirTestCase):
         data, out = self.tmp / "data", self.tmp / "out"
         data.mkdir()
         frame.to_csv(data / "aggregated_method_data.csv", index=False)
-        with mock.patch.object(mc, "DATA_DIR", data), mock.patch.object(mc, "OUTPUT_DIR", out), \
-                captured_output():
+        env = {"DATA_DIR": str(data), "CLASSIFIED_DATASET": str(out / "classified.csv")}
+        with mock.patch.dict("os.environ", env), captured_output():
             mc.main()
-        return pd.read_csv(out / "aggregated_method_data_metrics_labels.csv")
+        return pd.read_csv(out / "classified.csv")
 
     def test_adds_the_recommendations_and_keeps_every_method(self):
         frame = pd.DataFrame([dict(metrics(map_candidate_loops=1), project="p", file="A.java"),

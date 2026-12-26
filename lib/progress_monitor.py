@@ -20,8 +20,6 @@ import sys
 import time
 from pathlib import Path
 
-TRUTHY = {"1", "true", "yes", "on"}
-
 
 def _pid_alive(pid: int) -> bool:
     """True si el proceso `pid` sigue vivo (sin lanzar señales)."""
@@ -150,7 +148,9 @@ def maybe_launch_terminal(data_dir, main_log, stdout_log=None):
     Devuelve el proceso lanzado (o None). Se apoya en `sys.executable`, por lo
     que el panel hereda el mismo intérprete/entorno virtual.
     """
-    if os.getenv("SHOW_TERMINAL", "0").strip().lower() not in TRUTHY:
+    from lib import config  # aquí porque el panel ejecuta este fichero como script
+
+    if not config.load().show_terminal:
         return None
     script = Path(__file__).resolve()
     args = [sys.executable, str(script), "--pid", str(os.getpid()),

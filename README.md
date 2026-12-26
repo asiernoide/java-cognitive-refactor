@@ -45,14 +45,42 @@ cd ..
 
 ## Configuración
 
-Copia `.env.example` a `.env` y rellena, al menos, las variables `LLM_*`. Los parámetros principales son:
+Copia `.env.example` a `.env` y rellena, al menos, `LLM_API_KEY`. Los valores por defecto son los de los experimentos, así que solo hace falta definir lo que quieras cambiar. Las rutas relativas parten de la raíz del repositorio y todos los scripts se pueden lanzar desde cualquier directorio.
 
-| Grupo | Variables |
-|---|---|
-| Directorios y umbral | `PROJECTS_DIR` (proyectos a analizar), `DATA_DIR` (datasets y logs), `WORK_DIR` (copias de trabajo, por defecto `out/`), `CC_THRESHOLD` (15) |
-| Refactorización | `REFACTOR_MODE` (`stream`/`batch`), `REFACTOR_CYCLO_PENALTY` (λ), `REFACTOR_MAX_CYCLO_DELTA_PCT`, `REFACTOR_SEED`, `REFACTOR_MAX_TOKENS`, `REFACTOR_STREAM_TIMEOUT` (deadline de una generación individual), `REFACTOR_BATCH_MAX_TOKENS`, `REFACTOR_BATCH_TIMEOUT`, `REFACTOR_BATCH_RETRIES`, `REFACTOR_STREAM_FALLBACK`, `REFACTOR_BATCH_MAX_METHODS`, `REFACTOR_BATCH_OUTPUT_BUDGET`, `REFACTOR_RUN_TESTS` |
-| LLM | `LLM_BASE_URL`, `LLM_API_KEY` (opcional con un servidor local como Ollama), `LLM_MODEL`, `LLM_TEMPERATURE`, `LLM_MAX_TOKENS`, `LLM_TIMEOUT`, `LLM_STALL_TIMEOUT` (silencio máximo del stream), `LLM_REASONING_EFFORT` |
-| Interfaz | `SHOW_TERMINAL` (con `1`, abre una consola aparte con el panel de progreso del bucle) |
+Con otro proveedor cambia también `LLM_BASE_URL` y `LLM_MODEL`, y deja `LLM_REASONING_EFFORT` vacío si el modelo no lo admite.
+
+| Variable | Por defecto | Qué controla |
+|---|---|---|
+| `PROJECTS_DIR` | `projects` | Proyectos a analizar (una carpeta por proyecto) |
+| `DATA_DIR` | `data` | Datasets y logs |
+| `WORK_DIR` | `out` | Copias de trabajo del refactor |
+| `CLASSIFIED_DATASET` | `analysis/output/aggregated_method_data_metrics_labels.csv` | Dataset con las técnicas recomendadas: lo escribe `metrics_classifier.py` y lo lee el bucle |
+| `CC_THRESHOLD` | `15` | Complejidad cognitiva a partir de la cual un método entra en el dataset |
+| `REFACTOR_CYCLO_PENALTY` | `1` | λ: penalización por cada punto de ciclomática añadido |
+| `REFACTOR_MAX_CYCLO_DELTA_PCT` | `0` | Aumento máximo de ciclomática de un candidato, en % (0 = sin límite) |
+| `REFACTOR_SEED` | `42` | Semilla de los desempates |
+| `REFACTOR_MODE` | `batch` | `batch` (varios métodos por petición) o `stream` (una petición por método y técnica) |
+| `REFACTOR_MAX_TOKENS` | `300000` | Límite de tokens de salida de una petición individual |
+| `REFACTOR_STREAM_TIMEOUT` | `1800` | Segundos máximos de una petición individual |
+| `REFACTOR_BATCH_MAX_TOKENS` | `300000` | Límite de tokens de salida de un lote |
+| `REFACTOR_BATCH_TIMEOUT` | `600` | Segundos mínimos que se conceden a un lote (crece con su tamaño) |
+| `REFACTOR_BATCH_RETRIES` | `2` | Reintentos de cada técnica que falla en un lote, con el error exacto |
+| `REFACTOR_STREAM_FALLBACK` | `1` | Último intento individual de lo que sigue fallando tras los reintentos del lote |
+| `REFACTOR_BATCH_MAX_METHODS` | `3` | Métodos por lote |
+| `REFACTOR_BATCH_OUTPUT_BUDGET` | `6000` | Tokens de salida estimados por lote: si se superan, el lote se divide |
+| `REFACTOR_RUN_TESTS` | `never` | Experimental: ejecuta la suite del proyecto antes y después. `never`, `auto` (si tiene tests) o `always` |
+| `SHOW_TERMINAL` | `0` | Con `1`, abre una consola aparte con el progreso del bucle |
+| `LLM_BASE_URL` | `https://opencode.ai/zen/go/v1` | URL base de la API |
+| `LLM_API_KEY` | (vacío) | Clave de la API (no hace falta con un servidor local como Ollama) |
+| `LLM_MODEL` | `deepseek-v4.1-flash` | Modelo |
+| `LLM_TEMPERATURE` | `0.2` | Temperatura |
+| `LLM_MAX_TOKENS` | `300000` | Límite de tokens de salida cuando la petición no fija otro |
+| `LLM_TIMEOUT` | `120` | Segundos máximos de una petición sin streaming |
+| `LLM_STALL_TIMEOUT` | `120` | Segundos sin recibir datos tras los que se corta una respuesta en streaming |
+| `LLM_REASONING_EFFORT` | `low` | Esfuerzo de razonamiento (vacío = no se envía; hay modelos que no lo admiten) |
+| `OPENCODE_SESSION_ID` | (vacío) | Identificador de sesión de OpenCode (vacío = se genera y se guarda en `DATA_DIR`) |
+
+La tabla sale de `lib/config.py`, donde se define cada variable una sola vez (`python -m lib.config` la imprime). La suite comprueba que esta tabla y `.env.example` están al día.
 
 ### Criterio de aceptación de candidatos
 
@@ -229,6 +257,7 @@ Los tests comprueban **comportamiento observable**, no la implementación, para 
 | `test_refactor_log.py` | Lectura de logs v1 y v2 y el resumen `python -m lib.refactor_log` (cada candidato se cuenta una vez) |
 | `test_lambda_rescoring.py` | Re-puntuación de λ: la regla de selección con otros λ, desempates, bases fijas y comparación con una ejecución |
 | `test_llm_client.py` | El protocolo con un endpoint compatible con OpenAI (servidor local): SSE, reintentos, errores y JSON |
+| `test_config.py` | `lib/config.py`: rutas y tipos, que el README y `.env.example` estén al día y que el pipeline funcione desde cualquier directorio |
 | `test_data_pipeline.py` | `main.py` → agregado → dataset clasificado, y el dataset de entrenamiento |
 | `test_classifier.py` | Las reglas de `docs/labeler-script.md` e invariantes (máximo dos técnicas, determinismo) |
 | `test_workspace.py`, `test_tooling.py` | Copias de trabajo, reparto en paralelo, fusión de logs y panel de progreso |
@@ -260,7 +289,7 @@ java-cognitive-refactor/
 ├── metrics_classifier.py    # Clasificador determinista (reglas sobre métricas)
 ├── refactor_loop.py         # Bucle de refactorización con LLM
 ├── run_parallel.py          # Lanzador paralelo del bucle (N workers)
-├── lib/                     # ast_analyzer.py · llm_client.py · workspace.py · progress_monitor.py
+├── lib/                     # config.py · ast_analyzer.py · llm_client.py · workspace.py · progress_monitor.py
 │                            # candidates.py · refactor_log.py · scoring.py · lambda_rescoring.py
 ├── ast-analyzer/            # Analizador Java (Maven + JavaParser) → .jar
 ├── data/                    # Scripts de agregación/dataset y salidas (CSV, logs)
