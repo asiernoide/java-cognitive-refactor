@@ -301,7 +301,6 @@ class Loop:
 
     def _choose(self, outcome: Outcome) -> tuple[str, dict]:
         """Estado final del método y los demás campos de su decisión."""
-        method = outcome.method
         self._drop_outdated(outcome)
         if not outcome.candidates:
             reasons = " | ".join(dict.fromkeys(outcome.failed.values()))[:300]
