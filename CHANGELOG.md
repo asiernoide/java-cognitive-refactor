@@ -9,6 +9,7 @@ Desde la versión sin publicar, cada ejecución guarda en su log el commit y la 
 **Cambian los resultados.** Hay que volver a generar los datasets y repetir las ejecuciones para compararlas con otras.
 
 - **Análisis:** se leen los ficheros con sintaxis de Java 14 a 17, que antes se perdían (#5). Se corrigen las métricas de `if` anidados (#7, #8) y los patrones de bucle map, filter+map y reduce (#9, #10), de los que dependen las recomendaciones.
+- **Firmas:** `method_signature` incluye los puntos de los varargs, `m(String...)` (#19).
 - **CC de los candidatos:** se suma la de los métodos auxiliares de cualquier técnica, no solo de Extract Method (#1).
 - **Generación:** cada técnica que falla se reintenta con su error, en batch y en stream (#13, #47), y las respuestas truncadas se descartan (#12).
 - **Desempates:** dependen solo de la semilla y del método, no del orden ni de los workers (#41).

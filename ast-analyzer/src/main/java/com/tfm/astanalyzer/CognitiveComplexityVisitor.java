@@ -4,9 +4,7 @@ import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.AnnotationDeclaration;
 import com.github.javaparser.ast.body.CallableDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
-import com.github.javaparser.ast.body.ConstructorDeclaration;
 import com.github.javaparser.ast.body.EnumDeclaration;
-import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.RecordDeclaration;
 import com.github.javaparser.ast.expr.BinaryExpr;
 import com.github.javaparser.ast.expr.ConditionalExpr;
@@ -68,13 +66,11 @@ public class CognitiveComplexityVisitor extends VoidVisitorAdapter<Void> {
 
     private int complexity;
     private int nesting;
-    private boolean ignoreNesting;
     private final Set<Node> ignored;
 
     private CognitiveComplexityVisitor() {
         this.complexity = 0;
         this.nesting = 1; // el cuerpo del método está al nivel de anidamiento 1
-        this.ignoreNesting = false;
         this.ignored = Collections.newSetFromMap(new IdentityHashMap<>());
     }
 
@@ -83,23 +79,13 @@ public class CognitiveComplexityVisitor extends VoidVisitorAdapter<Void> {
      * Equivalente a methodComplexity() de sonar-java.
      */
     public static int computeComplexity(CallableDeclaration<?> callable) {
-        Optional<BlockStmt> body = getBody(callable);
+        Optional<BlockStmt> body = ASTAnalyzer.getBody(callable);
         if (body.isEmpty()) {
             return 0;
         }
         CognitiveComplexityVisitor visitor = new CognitiveComplexityVisitor();
         body.get().accept(visitor, null);
         return visitor.complexity;
-    }
-
-    /**
-     * Extrae el cuerpo del método/constructor (CallableDeclaration no expone
-     * getBody() de forma uniforme en la API de JavaParser).
-     */
-    private static Optional<BlockStmt> getBody(CallableDeclaration<?> callable) {
-        if (callable instanceof MethodDeclaration m)      return m.getBody();
-        if (callable instanceof ConstructorDeclaration c) return Optional.of(c.getBody());
-        return Optional.empty();
     }
 
     // ---------------------------------------------------------------------
@@ -109,13 +95,11 @@ public class CognitiveComplexityVisitor extends VoidVisitorAdapter<Void> {
     /** +nesting (incremento estructural + 1 por cada nivel de anidamiento). */
     private void increaseComplexityByNesting() {
         complexity += nesting;
-        ignoreNesting = false;
     }
 
     /** +1 fijo (independiente del anidamiento). */
     private void increaseComplexityByOne() {
         complexity += 1;
-        ignoreNesting = false;
     }
 
     // ---------------------------------------------------------------------
@@ -136,7 +120,6 @@ public class CognitiveComplexityVisitor extends VoidVisitorAdapter<Void> {
             nesting++;
         } else if (n.getElseStmt().isPresent()) {
             // else-if: no añade anidamiento extra; el else-if suma +1 neto.
-            ignoreNesting = true;
             complexity -= nesting - 1;
         }
         n.getElseStmt().ifPresent(e -> e.accept(this, arg));

@@ -1,5 +1,7 @@
 package com.tfm.astanalyzer;
 
+import com.github.javaparser.ParseProblemException;
+import com.github.javaparser.ParserConfiguration;
 import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.Node;
@@ -8,25 +10,15 @@ import com.github.javaparser.ast.body.ConstructorDeclaration;
 import com.github.javaparser.ast.body.EnumConstantDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.TypeDeclaration;
-import com.github.javaparser.ast.stmt.*;
-import com.github.javaparser.ast.expr.BinaryExpr;
-import com.github.javaparser.ast.expr.ConditionalExpr;
-import com.github.javaparser.ast.expr.LambdaExpr;
-import com.github.javaparser.ast.expr.MethodCallExpr;
+import com.github.javaparser.ast.stmt.BlockStmt;
+import com.github.javaparser.ast.stmt.LocalClassDeclarationStmt;
+import com.github.javaparser.ast.stmt.LocalRecordDeclarationStmt;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
-import com.github.javaparser.ast.stmt.ReturnStmt;
-import com.github.javaparser.ast.stmt.TryStmt;
-import com.github.javaparser.ast.stmt.SwitchStmt;
-import com.github.javaparser.ast.stmt.SwitchEntry;
-import com.github.javaparser.ast.stmt.ForStmt;
-import com.github.javaparser.ast.stmt.WhileStmt;
-import com.github.javaparser.ast.stmt.DoStmt;
 import com.github.javaparser.ast.body.Parameter;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -65,6 +57,34 @@ import java.util.stream.Stream;
  */
 public class ASTAnalyzer {
 
+    /**
+     * Niveles de lenguaje con los que se intenta leer un fichero, por orden.
+     *
+     * Sin fijarlo, JavaParser usa Java 11 y rechaza el fichero ENTERO si contiene un
+     * record, una switch expression, un instanceof con patrón o un text block. Los
+     * niveles anteriores a Java 17 solo sirven de respaldo: JavaParser prohíbe usar
+     * como identificador `sealed` y `permits` (desde 17) y `record` como nombre de clase
+     * (desde 16), que es código válido y aparece en proyectos reales (p. ej. Tomcat).
+     */
+    private static final List<ParserConfiguration.LanguageLevel> LANGUAGE_LEVELS = List.of(
+            ParserConfiguration.LanguageLevel.JAVA_17,
+            ParserConfiguration.LanguageLevel.JAVA_16,
+            ParserConfiguration.LanguageLevel.JAVA_11);
+
+    /** Parsea un fichero; si ningún nivel lo acepta, lanza el error del nivel más alto. */
+    static CompilationUnit parse(Path file) throws IOException {
+        ParseProblemException error = null;
+        for (ParserConfiguration.LanguageLevel level : LANGUAGE_LEVELS) {
+            StaticJavaParser.getParserConfiguration().setLanguageLevel(level);
+            try {
+                return StaticJavaParser.parse(file);
+            } catch (ParseProblemException e) {
+                if (error == null) error = e;
+            }
+        }
+        throw error;
+    }
+
     public static void main(String[] args) {
         // Modo escaneo de proyecto: detección local de métodos complejos.
         if (args.length >= 2 && args[0].equals("scan")) {
@@ -94,7 +114,7 @@ public class ASTAnalyzer {
         String anchor = args[1];
 
         try {
-            CompilationUnit cu = StaticJavaParser.parse(new FileInputStream(filePath));
+            CompilationUnit cu = parse(Path.of(filePath));
 
             if (anchor.equals(ALL_METHODS)) {
                 System.out.println(new Gson().toJson(analyzeAll(cu)));
@@ -253,7 +273,7 @@ public class ASTAnalyzer {
     private static void scanFile(Path root, Path file, int threshold, Gson gson,
                                  List<JsonObject> results, List<JsonObject> errors) {
         try {
-            CompilationUnit cu = StaticJavaParser.parse(file.toFile());
+            CompilationUnit cu = parse(file);
             for (CallableDeclaration<?> c : collectCallables(cu)) {
                 if (getBody(c).isEmpty()) continue;
                 if (isExcludedScope(c)) continue; // método de clase anónima/local (no lo reporta S3776)
@@ -337,11 +357,13 @@ public class ASTAnalyzer {
             return true; // método del cuerpo de una constante de enum
         }
         // Subir hasta la declaración de tipo contenedora más próxima: si está
-        // dentro de un método (clase local) el método queda excluido.
+        // dentro de un método (clase o record local) el método queda excluido.
         Node n = parent;
         while (n != null) {
             if (n instanceof TypeDeclaration<?> td) {
-                return td.getParentNode().orElse(null) instanceof LocalClassDeclarationStmt;
+                Node container = td.getParentNode().orElse(null);
+                return container instanceof LocalClassDeclarationStmt
+                        || container instanceof LocalRecordDeclarationStmt;
             }
             if (n instanceof ObjectCreationExpr oce && oce.getAnonymousClassBody().isPresent()) {
                 return true;
@@ -434,7 +456,7 @@ public class ASTAnalyzer {
         for (CallableDeclaration<?> c : collectCallables(cu)) {
             if (!c.getNameAsString().equals(parsed.methodName)) continue;
             if (!paramsMatch(c, parsed)) continue;
-            if (parsed.className != null && !enclosingClassPath(c).endsWith(parsed.className)) continue;
+            if (parsed.className != null && !isClass(enclosingClassPath(c), parsed.className)) continue;
             if (getBody(c).isEmpty()) continue; // solo métodos con cuerpo
             matches.add(c);
         }
@@ -470,11 +492,22 @@ public class ASTAnalyzer {
         boolean first = true;
         for (Parameter p : m.getParameters()) {
             if (!first) sb.append(',');
-            sb.append(p.getType().asString());
+            sb.append(typeOf(p));
             first = false;
         }
         sb.append(')');
         return sb.toString();
+    }
+
+    /** Tipo de un parámetro tal como se declara; los varargs, con sus puntos ("String..."). */
+    private static String typeOf(Parameter p) {
+        return p.getType().asString() + (p.isVarArgs() ? "..." : "");
+    }
+
+    /** true si `name` es la clase de `path` o sus últimos niveles: "Inner" y "Outer.Inner"
+     *  valen para "Outer.Inner", pero no para "Outer.MyInner". */
+    private static boolean isClass(String path, String name) {
+        return path.equals(name) || path.endsWith("." + name);
     }
 
     /** Ruta de la(s) clase(s) contenedora(s), p.ej. "Outer.Inner". */
@@ -496,7 +529,7 @@ public class ASTAnalyzer {
         List<Parameter> params = m.getParameters();
         if (params.size() != sig.paramTypes.size()) return false;
         for (int i = 0; i < params.size(); i++) {
-            if (!normalize(params.get(i).getType().asString()).equals(normalize(sig.paramTypes.get(i)))) {
+            if (!normalize(typeOf(params.get(i))).equals(normalize(sig.paramTypes.get(i)))) {
                 return false;
             }
         }
@@ -563,13 +596,13 @@ public class ASTAnalyzer {
      * CallableDeclaration no expone getBody() directamente en la API de JavaParser;
      * cada subclase lo declara por separado con tipo de retorno distinto.
      */
-    private static Optional<BlockStmt> getBody(CallableDeclaration<?> callable) {
+    static Optional<BlockStmt> getBody(CallableDeclaration<?> callable) {
         if (callable instanceof MethodDeclaration m)      return m.getBody();
         if (callable instanceof ConstructorDeclaration c) return Optional.of(c.getBody());
         return Optional.empty();
     }
 
-        // -------------------------------------------------------------------------
+    // -------------------------------------------------------------------------
     // ANÁLISIS DEL MÉTODO
     // -------------------------------------------------------------------------
 
@@ -585,451 +618,9 @@ public class ASTAnalyzer {
         m.loc               = endLine - startLine + 1;
         m.method_signature  = signature(method);
         m.enclosing_class   = enclosingClassPath(method);
-
-        // Complejidad cognitiva (replica local del algoritmo de SonarQube S3776)
+        m.parameter_count   = method.getParameters().size();
         m.cognitive_complexity = CognitiveComplexityVisitor.computeComplexity(method);
-
-        // Complejidad ciclomática (McCabe) y proxy de trabajo/allocaciones
-        m.cyclomatic_complexity = cyclomaticComplexity(method);
-        m.method_invocations = method.findAll(MethodCallExpr.class).size();
-
-        // Recoger todos los statements del cuerpo del método
-        List<Statement> allStatements = method.findAll(Statement.class);
-
-        m.statement_count = countStatements(allStatements);
-        m.branch_count    = countBranches(method);
-
-        // Métricas de ifs anidados
-        m.max_if_nesting              = computeMaxIfNesting(method);
-        m.nested_if_chains            = countNestedIfChains(method, false);
-        m.nested_if_chains_with_else  = countNestedIfChains(method, true);
-
-        // Métricas de bucles foreach
-        List<ForEachStmt> foreachLoops = method.findAll(ForEachStmt.class);
-        m.foreach_count              = foreachLoops.size();
-        m.simple_foreach_count       = countSimpleForeachLoops(foreachLoops);
-        m.map_candidate_loops        = countMapCandidateLoops(foreachLoops);
-        m.filter_map_candidate_loops = countFilterMapCandidateLoops(foreachLoops);
-        m.reduce_candidate_loops     = countReduceCandidateLoops(foreachLoops);
-
-        // Métricas adicionales
-        m.return_count              = method.findAll(ReturnStmt.class).size();
-        m.try_catch_count           = method.findAll(TryStmt.class).size();
-        m.switch_case_count         = countSwitchCases(method);
-        m.loop_body_max_statements  = computeLoopBodyMaxStatements(method);
-        m.parameter_count           = method.getParameters().size();
-
+        new MetricsVisitor(m).visit(method);
         return m;
-    }
-
-    // -------------------------------------------------------------------------
-    // CONTEO DE STATEMENTS
-    // Cuenta statements "relevantes": no cuenta bloques vacíos ni el propio
-    // cuerpo del método, solo los statements con contenido semántico real.
-    // -------------------------------------------------------------------------
-
-    private static int countStatements(List<Statement> statements) {
-        int count = 0;
-        for (Statement s : statements) {
-            if (s instanceof BlockStmt)      continue; // solo el bloque contenedor
-            if (s instanceof EmptyStmt)      continue; // punto y coma suelto
-            count++;
-        }
-        return count;
-    }
-
-    // -------------------------------------------------------------------------
-    // CONTEO DE RAMAS
-    // Ramas = if + else + case (switch) + catch
-    // -------------------------------------------------------------------------
-
-    private static int countBranches(CallableDeclaration<?> method) {
-        int count = 0;
-
-        // if / else
-        for (IfStmt ifStmt : method.findAll(IfStmt.class)) {
-            count++; // rama if
-            if (ifStmt.getElseStmt().isPresent()) count++; // rama else
-        }
-
-        // switch: cada case con etiqueta cuenta como una rama
-        for (SwitchEntry entry : method.findAll(SwitchEntry.class)) {
-            if (!entry.getLabels().isEmpty()) count++;
-        }
-
-        // catch
-        count += method.findAll(CatchClause.class).size();
-
-        return count;
-    }
-
-    // -------------------------------------------------------------------------
-    // PROFUNDIDAD MÁXIMA DE IFS ANIDADOS
-    // Recorre recursivamente el AST midiendo la profundidad de anidamiento
-    // de IfStmt dentro de otros IfStmt (ignorando el else-if plano).
-    // -------------------------------------------------------------------------
-
-    private static int computeMaxIfNesting(CallableDeclaration<?> method) {
-        if (getBody(method).isEmpty()) return 0;
-        return maxIfDepth(getBody(method).get(), 0);
-    }
-
-    private static int maxIfDepth(Statement stmt, int currentDepth) {
-        if (stmt instanceof IfStmt ifStmt) {
-            int depth = currentDepth + 1;
-            int maxInThen = maxIfDepth(ifStmt.getThenStmt(), depth);
-
-            // El else-if directo NO suma profundidad (es un bloque plano)
-            int maxInElse = 0;
-            if (ifStmt.getElseStmt().isPresent()) {
-                Statement elseStmt = ifStmt.getElseStmt().get();
-                if (elseStmt instanceof IfStmt) {
-                    // else-if: continúa en el mismo nivel
-                    maxInElse = maxIfDepth(elseStmt, currentDepth);
-                } else {
-                    maxInElse = maxIfDepth(elseStmt, depth);
-                }
-            }
-
-            return Math.max(depth, Math.max(maxInThen, maxInElse));
-        }
-
-        if (stmt instanceof BlockStmt block) {
-            int max = currentDepth;
-            for (Statement child : block.getStatements()) {
-                max = Math.max(max, maxIfDepth(child, currentDepth));
-            }
-            return max;
-        }
-
-        // Para otros statements con cuerpo (for, while, try...) seguimos bajando
-        int max = currentDepth;
-        for (Statement child : stmt.findAll(Statement.class, s -> s != stmt)) {
-            // Solo bajar un nivel directo para no sobrecontar
-            if (stmt.getChildNodes().contains(child)) {
-                max = Math.max(max, maxIfDepth(child, currentDepth));
-            }
-        }
-        return max;
-    }
-
-    // -------------------------------------------------------------------------
-    // CADENAS DE IFS ANIDADOS SIN STATEMENTS INTERMEDIOS
-    //
-    // Hay dos variantes según si el if interior tiene else o no:
-    //
-    // Sin else → colapsable con &&:
-    //   if (a) {
-    //       if (b) { st1; }   <-- equivale exactamente a if(a && b)
-    //   }
-    //
-    // Con else → NO colapsable con && (el else pertenece al if interior
-    // y cambiaría la semántica). Candidato a Extract Method:
-    //   if (a) {
-    //       if (b) { st1; }
-    //       else   { st2; }   <-- st2 se ejecuta cuando a=true y b=false;
-    //   }                         colapsar con && eliminaría ese caso
-    //
-    // En ambos casos NO se cuenta si hay statements entre el if exterior
-    // y el if interior:
-    //   if (a) {
-    //       x++;              <-- código entre medias: no es cadena directa
-    //       if (b) { ... }
-    //   }
-    //
-    // @param countWithElse  true  → cuenta cadenas cuyo if interior tiene else
-    //                       false → cuenta cadenas cuyo if interior NO tiene else
-    // -------------------------------------------------------------------------
-
-    private static int countNestedIfChains(CallableDeclaration<?> method, boolean countWithElse) {
-        if (getBody(method).isEmpty()) return 0;
-        int[] count = {0};
-        findNestedIfChains(getBody(method).get(), count, countWithElse);
-        return count[0];
-    }
-
-    private static void findNestedIfChains(Statement stmt, int[] count, boolean countWithElse) {
-        if (stmt instanceof IfStmt ifStmt) {
-            Statement thenStmt = ifStmt.getThenStmt();
-            Statement innerStmt = unwrapBlock(thenStmt);
-
-            if (innerStmt instanceof IfStmt innerIf) {
-                // El then contiene SOLO otro if: comprobar si tiene else
-                boolean innerHasElse = innerIf.getElseStmt().isPresent();
-
-                if (innerHasElse == countWithElse) {
-                    count[0]++;
-                }
-                // Continuar buscando cadenas dentro del if interior
-                findNestedIfChains(innerStmt, count, countWithElse);
-            } else {
-                // El then no es un if directo: seguir buscando dentro
-                findNestedIfChains(thenStmt, count, countWithElse);
-            }
-
-            // Buscar también dentro del else
-            ifStmt.getElseStmt().ifPresent(e -> findNestedIfChains(e, count, countWithElse));
-            return;
-        }
-
-        if (stmt instanceof BlockStmt block) {
-            for (Statement child : block.getStatements()) {
-                findNestedIfChains(child, count, countWithElse);
-            }
-            return;
-        }
-
-        // Otros statements: buscar dentro de sus hijos directos
-        for (var child : stmt.getChildNodes()) {
-            if (child instanceof Statement s) {
-                findNestedIfChains(s, count, countWithElse);
-            }
-        }
-    }
-
-    /**
-     * Si el bloque contiene un único statement (ignorando bloques vacíos),
-     * devuelve ese statement. Si no, devuelve el propio stmt.
-     * Esto permite tratar "if(a) if(b)..." y "if(a) { if(b)... }" igual.
-     */
-    private static Statement unwrapBlock(Statement stmt) {
-        if (stmt instanceof BlockStmt block) {
-            List<Statement> nonEmpty = block.getStatements().stream()
-                    .filter(s -> !(s instanceof EmptyStmt))
-                    .toList();
-            if (nonEmpty.size() == 1) {
-                return nonEmpty.get(0);
-            }
-        }
-        return stmt;
-    }
-
-    // -------------------------------------------------------------------------
-    // FOREACH SIMPLES
-    // Un foreach es "simple" si su cuerpo solo contiene statements básicos
-    // (asignaciones, llamadas a métodos, returns) sin estructuras de control
-    // anidadas (ifs, loops, try/catch). Estos son los más fácilmente
-    // convertibles a stream/lambda.
-    // -------------------------------------------------------------------------
-
-    private static int countSimpleForeachLoops(List<ForEachStmt> loops) {
-        int count = 0;
-        for (ForEachStmt loop : loops) {
-            if (isForeachSimple(loop)) count++;
-        }
-        return count;
-    }
-
-    private static boolean isForeachSimple(ForEachStmt loop) {
-        // El cuerpo no debe contener estructuras de control anidadas. Se busca
-        // en el CUERPO del bucle, no en el bucle completo: findAll incluiría el
-        // propio foreach y lo marcaría siempre como no simple.
-        Statement body = loop.getBody();
-        boolean hasNestedControl =
-                !body.findAll(IfStmt.class).isEmpty()        ||
-                !body.findAll(ForStmt.class).isEmpty()       ||
-                !body.findAll(ForEachStmt.class).isEmpty()   ||
-                !body.findAll(WhileStmt.class).isEmpty()     ||
-                !body.findAll(DoStmt.class).isEmpty()        ||
-                !body.findAll(TryStmt.class).isEmpty()       ||
-                !body.findAll(SwitchStmt.class).isEmpty();
-
-        return !hasNestedControl;
-    }
-
-    // -------------------------------------------------------------------------
-    // FOREACH CANDIDATOS A STREAM/LAMBDA — PATRÓN MAP
-    //
-    // Un foreach es candidato a map() cuando su cuerpo contiene un único
-    // statement: una transformación directa de cada elemento.
-    //
-    // Ejemplo:
-    //   for (User u : users) { result.add(u.getName()); }
-    //   → users.stream().map(User::getName).collect(toList())
-    // -------------------------------------------------------------------------
-
-    private static int countMapCandidateLoops(List<ForEachStmt> loops) {
-        int count = 0;
-        for (ForEachStmt loop : loops) {
-            if (isMapCandidate(loop)) count++;
-        }
-        return count;
-    }
-
-    private static boolean isMapCandidate(ForEachStmt loop) {
-        List<Statement> stmts = getBodyStatements(loop);
-        // Cuerpo de exactamente un statement y sin if (eso sería filter+map)
-        return stmts.size() == 1 && !(stmts.get(0) instanceof IfStmt);
-    }
-
-    // -------------------------------------------------------------------------
-    // FOREACH CANDIDATOS A STREAM/LAMBDA — PATRÓN FILTER+MAP
-    //
-    // Un foreach es candidato a filter().map() cuando su cuerpo contiene
-    // un único if simple (sin anidamiento) con una operación dentro.
-    //
-    // Ejemplo:
-    //   for (User u : users) { if (u.isActive()) result.add(u); }
-    //   → users.stream().filter(User::isActive).collect(toList())
-    // -------------------------------------------------------------------------
-
-    private static int countFilterMapCandidateLoops(List<ForEachStmt> loops) {
-        int count = 0;
-        for (ForEachStmt loop : loops) {
-            if (isFilterMapCandidate(loop)) count++;
-        }
-        return count;
-    }
-
-    private static boolean isFilterMapCandidate(ForEachStmt loop) {
-        List<Statement> stmts = getBodyStatements(loop);
-        if (stmts.size() != 1) return false;
-        if (!(stmts.get(0) instanceof IfStmt ifStmt)) return false;
-
-        // El if no debe tener else (eso complicaría la transformación)
-        if (ifStmt.getElseStmt().isPresent()) return false;
-
-        // El cuerpo del if debe ser un statement simple, sin bucles ni ifs anidados
-        Statement inner = unwrapBlock(ifStmt.getThenStmt());
-        return !(inner instanceof IfStmt)
-            && !(inner instanceof ForEachStmt)
-            && !(inner instanceof ForStmt)
-            && !(inner instanceof WhileStmt);
-    }
-
-    // -------------------------------------------------------------------------
-    // FOREACH CANDIDATOS A STREAM/LAMBDA — PATRÓN REDUCE
-    //
-    // Un foreach es candidato a reduce()/collect() cuando acumula un resultado
-    // (suma, conteo, concatenación) con a lo sumo un if de guarda, sin bucles
-    // anidados que compliquen la transformación.
-    //
-    // Ejemplo:
-    //   for (int n : numbers) { if (n > 0) total += n; }
-    //   → numbers.stream().filter(n -> n > 0).reduce(0, Integer::sum)
-    // -------------------------------------------------------------------------
-
-    private static int countReduceCandidateLoops(List<ForEachStmt> loops) {
-        int count = 0;
-        for (ForEachStmt loop : loops) {
-            if (isReduceCandidate(loop)) count++;
-        }
-        return count;
-    }
-
-    private static boolean isReduceCandidate(ForEachStmt loop) {
-        List<Statement> stmts = getBodyStatements(loop);
-
-        // Ya cubierto por map o filter+map
-        if (stmts.size() == 1) return false;
-
-        // Máximo dos statements: un if de guarda y una acumulación
-        if (stmts.size() > 2) return false;
-
-        boolean hasIf = stmts.stream().anyMatch(s -> s instanceof IfStmt);
-        boolean noNestedLoops =
-                loop.findAll(ForEachStmt.class).size() <= 1 &&
-                loop.findAll(ForStmt.class).isEmpty()       &&
-                loop.findAll(WhileStmt.class).isEmpty();
-
-        return hasIf && noNestedLoops;
-    }
-
-    // -------------------------------------------------------------------------
-    // HELPER: obtener los statements del cuerpo de un foreach
-    // -------------------------------------------------------------------------
-
-    private static List<Statement> getBodyStatements(ForEachStmt loop) {
-        Statement body = loop.getBody();
-        return body instanceof BlockStmt block
-                ? block.getStatements()
-                : List.of(body);
-    }
-
-    // -------------------------------------------------------------------------
-    // COMPLEJIDAD CICLOMÁTICA (McCABE)
-    // V(G) = 1 + puntos de decisión. Puntos de decisión:
-    //   if, while, do, for, foreach, case (sin default), catch, ternario (?:)
-    //   y cada operador lógico && / || (cada operador cuenta 1, sin colapsar).
-    // -------------------------------------------------------------------------
-
-    private static int cyclomaticComplexity(CallableDeclaration<?> method) {
-        int cyclo = 1;
-        cyclo += method.findAll(IfStmt.class).size();
-        cyclo += method.findAll(WhileStmt.class).size();
-        cyclo += method.findAll(DoStmt.class).size();
-        cyclo += method.findAll(ForStmt.class).size();
-        cyclo += method.findAll(ForEachStmt.class).size();
-        cyclo += countSwitchCases(method);
-        cyclo += method.findAll(CatchClause.class).size();
-        cyclo += method.findAll(ConditionalExpr.class).size();
-        for (BinaryExpr b : method.findAll(BinaryExpr.class)) {
-            if (b.getOperator() == BinaryExpr.Operator.AND
-                    || b.getOperator() == BinaryExpr.Operator.OR) {
-                cyclo++;
-            }
-        }
-        return cyclo;
-    }
-
-    // -------------------------------------------------------------------------
-    // CONTEO DE CASE EN SWITCH
-    // Cuenta todos los case (con etiqueta) en todos los switch del método.
-    // -------------------------------------------------------------------------
-
-    private static int countSwitchCases(CallableDeclaration<?> method) {
-        int count = 0;
-        for (SwitchStmt sw : method.findAll(SwitchStmt.class)) {
-            for (SwitchEntry entry : sw.getEntries()) {
-                if (!entry.getLabels().isEmpty()) {
-                    count++;
-                }
-            }
-        }
-        return count;
-    }
-
-    // -------------------------------------------------------------------------
-    // MÁXIMO DE STATEMENTS EN CUERPO DE BUCLE
-    // Recorre todos los bucles (for, foreach, while, do-while) del método
-    // y devuelve el número máximo de statements dentro de un mismo cuerpo.
-    // Útil para discriminar bucles trivialmente convertibles a stream (1-2
-    // statements) de los que requerirían una reescritura mayor.
-    // -------------------------------------------------------------------------
-
-    private static int computeLoopBodyMaxStatements(CallableDeclaration<?> method) {
-        int maxStmts = 0;
-
-        List<Statement> loopBodies = new ArrayList<>();
-
-        for (ForEachStmt loop : method.findAll(ForEachStmt.class)) {
-            loopBodies.add(loop.getBody());
-        }
-        for (ForStmt loop : method.findAll(ForStmt.class)) {
-            loopBodies.add(loop.getBody());
-        }
-        for (WhileStmt loop : method.findAll(WhileStmt.class)) {
-            loopBodies.add(loop.getBody());
-        }
-        for (DoStmt loop : method.findAll(DoStmt.class)) {
-            loopBodies.add(loop.getBody());
-        }
-
-        for (Statement body : loopBodies) {
-            List<Statement> stmts = body instanceof BlockStmt block
-                    ? block.getStatements()
-                    : List.of(body);
-            int count = 0;
-            for (Statement s : stmts) {
-                if (!(s instanceof EmptyStmt)) {
-                    count++;
-                }
-            }
-            if (count > maxStmts) {
-                maxStmts = count;
-            }
-        }
-
-        return maxStmts;
     }
 }
