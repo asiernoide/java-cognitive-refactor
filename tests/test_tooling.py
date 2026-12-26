@@ -7,9 +7,12 @@ import unittest
 from collections import Counter
 from unittest import mock
 
+import pandas as pd
+
 import run_parallel as parallel
 from lib import progress_monitor as monitor
 from lib import refactor_log
+from lib.techniques import TARGETS
 from tests.support import TempDirTestCase, captured_output
 
 
@@ -42,13 +45,6 @@ class ProjectDistributionTests(TempDirTestCase):
         groups = parallel.project_groups(self.tmp, 2, {a, b, c, d}, weights)
         self.assertEqual(sorted(sum(weights[p] for p in g) for g in groups), [105, 110])
 
-    def test_the_work_of_a_project_are_its_methods_with_a_technique(self):
-        dataset = self.tmp / "classified.csv"
-        self.assertEqual(parallel.labelled_methods(dataset), {})
-        dataset.write_text("project,file,refactor_extract_method,refactor_lambda_map\n"
-                           "a,A.java,1,1\na,B.java,0,0\nb,C.java,0,1\na,D.java,1,0\n",
-                           encoding="utf-8")
-        self.assertEqual(parallel.labelled_methods(dataset), {"a": 2, "b": 1})
 
 
 class MergeLogsTests(TempDirTestCase):
@@ -94,6 +90,12 @@ class LauncherTests(TempDirTestCase):
             "CLASSIFIED_DATASET": str(self.tmp / "classified.csv")})
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.write_dataset([("a", 1), ("b", 1)])
+
+    def write_dataset(self, methods):
+        pd.DataFrame([{"project": p, "file": "A.java", "method_start_line": line,
+                       **{t: int(t == TARGETS[0]) for t in TARGETS}} for p, line in methods]
+                     ).to_csv(self.tmp / "classified.csv", index=False)
 
     def launch(self, *args) -> list[list[str]]:
         with mock.patch.object(sys, "argv", ["run_parallel.py", *args]), \
@@ -115,6 +117,21 @@ class LauncherTests(TempDirTestCase):
                          {str(self.tmp / "data" / "refactor_log_lambda_0.jsonl")})
         self.assertEqual([os.path.basename(self.option(c, "--log")) for c in commands],
                          ["refactor_log_lambda_0_w0.jsonl", "refactor_log_lambda_0_w1.jsonl"])
+
+    def test_a_methods_file_only_launches_its_projects(self):
+        sample = self.tmp / "sample.csv"
+        sample.write_text("project,file,method_start_line\nb,A.java,1\n", encoding="utf-8")
+        [command] = self.launch("-n", "2", "--methods-file", str(sample))
+        self.assertEqual(self.option(command, "--project"), "b")
+        self.assertEqual(self.option(command, "--methods-file"), str(sample.resolve()))
+
+    def test_without_dataset_nothing_is_deleted_or_launched(self):
+        (self.tmp / "classified.csv").unlink()
+        log = self.tmp / "data" / "refactor_log.jsonl"
+        log.write_text("{}\n", encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "dataset clasificado"):
+            self.launch("--fresh")
+        self.assertTrue(log.exists())
 
     def test_another_configuration_stops_before_deleting_or_launching(self):
         log = self.tmp / "data" / "refactor_log.jsonl"

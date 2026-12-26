@@ -37,6 +37,7 @@ from lib import ast_analyzer as ast
 from lib import (build_tool, candidates, config, llm_client, progress_monitor,
                  refactor_log, run_log, scoring, workspace)
 from lib.candidates import InvalidCandidate
+from lib.dataset import DatasetError, labelled, load_classified
 from lib.generation import BatchCalls, Method, Request, SingleCalls
 from lib.java_source import JavaFile
 from lib.progress import Progress
@@ -391,6 +392,9 @@ def run_tests_timed(tool: build_tool.BuildTool) -> dict:
 def parse_args():
     parser = argparse.ArgumentParser(description="Bucle de refactorización con LLM")
     parser.add_argument("--project", help="Proyecto concreto (carpeta en projects/)")
+    parser.add_argument("--methods-file", type=Path,
+                        help="CSV con los métodos que hay que procesar (project, file y "
+                        "method_start_line), p. ej. el de sample_methods.py")
     parser.add_argument("--limit", type=int,
                         help="Máximo de métodos con técnica a procesar en esta ejecución (no "
                         "cuentan los ya resueltos ni los que no tienen técnica)")
@@ -427,15 +431,6 @@ def prepare_workspaces(cfg: config.Config, work_dir: Path, projects: set[str] | 
     return dict(pairs)
 
 
-def load_classified_dataset(path: Path, projects: set[str] | None) -> pd.DataFrame:
-    """Dataset clasificado, solo con los proyectos elegidos."""
-    if not path.is_file():
-        sys.exit(f"ERROR: no existe el dataset clasificado {path}. Ejecuta main.py, "
-                 f"data/aggregate_method_data.py y metrics_classifier.py.")
-    dataset = pd.read_csv(path)
-    return dataset if projects is None else dataset[dataset["project"].isin(projects)]
-
-
 def pending_rows(project: str, df: pd.DataFrame, done: set, limit_left: int | None,
                  progress: Progress) -> tuple[list, int]:
     """Filas pendientes de un proyecto (sin las ya resueltas al reanudar) y cupo gastado.
@@ -468,9 +463,9 @@ def main():
 
     try:
         ast.check_requirements()
-    except ast.AnalyzerError as e:
+        dataset = load_classified(cfg.classified_dataset, projects, args.methods_file)
+    except (ast.AnalyzerError, DatasetError) as e:
         sys.exit(f"ERROR: {e}")
-    dataset = load_classified_dataset(cfg.classified_dataset, projects)
     client = llm_client.LLMClient(cfg=cfg)
     if client.missing_required_key:
         sys.exit(f"ERROR: {client.base_url} necesita una clave y LLM_API_KEY no está definida "
@@ -489,7 +484,8 @@ def main():
           f"reasoning_effort={client.reasoning_effort}")
     print(f"  LOG={log.path}")
 
-    header = run_log.run_config(cfg, client, args.run_id, projects, args.limit, args.dry_run)
+    header = run_log.run_config(cfg, client, args.run_id, projects, args.limit, args.dry_run,
+                                args.methods_file)
     if not args.dry_run and not args.force_resume:
         conflict = run_log.resume_conflict(resume_path, header, projects, args.fresh)
         if conflict:
@@ -512,7 +508,7 @@ def main():
         print(f"[resume] {len(done)} métodos ya procesados; se reanudará desde ahí")
 
     loop = Loop(cfg, client, log)
-    progress = Progress(len(dataset), int((dataset[TARGETS].sum(axis=1) > 0).sum()), quiet=args.quiet)
+    progress = Progress(len(dataset), int(labelled(dataset).sum()), quiet=args.quiet)
     left = args.limit or None
     for project, df in dataset.groupby("project", sort=True):
         if project not in copies:

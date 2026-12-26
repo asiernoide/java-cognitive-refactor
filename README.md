@@ -244,7 +244,28 @@ python compare_labelers.py data/reference/original_labels_989.csv [--random-fore
 
 Da precisión, recall y F1 por técnica (y micro/macro) frente a las etiquetas originales. Compara sobre los mismos métodos la primera versión del recomendador, la actual y, con `--random-forest`, un Random Forest. Detalles en [docs/labeler-script.md](docs/labeler-script.md#comparación-con-el-etiquetado-original).
 
-### 12. Uso directo del analizador AST
+### 12. Repetir una ejecución sobre los mismos métodos
+
+Sirve para medir cuánto cambian los resultados al repetir (estabilidad del LLM) y para comparar modelos.
+
+```bash
+# Muestra fija, estratificada por proyecto y técnicas
+python sample_methods.py --size 60 [--seed 42] [--project P] --out data/sample.csv
+
+# Una ejecución por repetición o por modelo, cada una con su log y sus copias
+python refactor_loop.py --run-id rep_1 --methods-file data/sample.csv
+python refactor_loop.py --run-id rep_2 --methods-file data/sample.csv
+LLM_MODEL=<otro> python refactor_loop.py --run-id otro_1 --methods-file data/sample.csv
+
+# Informe
+python -m lib.run_variability data/refactor_log_rep_1.jsonl data/refactor_log_rep_2.jsonl \
+    data/refactor_log_otro_1.jsonl [--labels A B C] [--format text|csv|latex]
+```
+
+- **`--methods-file`** (también en `run_parallel.py`) acepta cualquier CSV con las columnas `project`, `file` y `method_start_line`. Si algún método no está en el dataset, la ejecución no empieza: con un dataset regenerado, la muestra podría apuntar a otros métodos.
+- **`lib.run_variability`** da los resultados de cada ejecución, con media y desviación típica, y compara cada par de ejecuciones método a método: misma decisión, misma técnica, mismos candidatos válidos y mismo ΔCC. Separa los pares con la misma configuración de los que cambian algo (modelo, proveedor, λ, modo…), según la cabecera de cada log.
+
+### 13. Uso directo del analizador AST
 
 ```bash
 # Escaneo de un proyecto: métodos con cognitive_complexity > umbral (15 por defecto)
@@ -335,6 +356,7 @@ java-cognitive-refactor/
 ├── validate_refactors.py    # Validación funcional: compilación, tests y cobertura
 ├── export_examples.py       # Ejemplos antes/después en Markdown o LaTeX
 ├── compare_labelers.py      # P, R y F1 de los recomendadores frente al etiquetado original
+├── sample_methods.py        # Muestra fija de métodos para repetir ejecuciones
 ├── lib/
 │   ├── config.py · techniques.py                # configuración y técnicas
 │   ├── ast_analyzer.py · java_source.py         # analizador y edición de ficheros Java
@@ -343,7 +365,8 @@ java-cognitive-refactor/
 │   ├── run_log.py · refactor_log.py             # escribir y leer el log
 │   ├── progress.py · progress_monitor.py        # progreso en consola
 │   ├── build_tool.py · coverage.py              # validación funcional
-│   └── lambda_rescoring.py · failure_analysis.py · label_metrics.py   # análisis de resultados
+│   ├── dataset.py                               # leer el dataset clasificado o parte de él
+│   └── lambda_rescoring.py · failure_analysis.py · label_metrics.py · run_variability.py   # análisis
 ├── ast-analyzer/            # Analizador Java (Maven + JavaParser) → .jar
 ├── data/                    # Scripts de agregación/dataset y salidas (CSV, logs)
 ├── analysis/                # (no versionado) dataset clasificado (output/) y análisis locales
