@@ -21,7 +21,7 @@ Desde la versión sin publicar, cada ejecución guarda en su log el commit y la 
 - El analizador es un único proceso durante toda la ejecución, y los candidatos se miden en memoria (#45).
 - Los errores de escaneo se informan en lugar de perderse (#17).
 - Los ficheros Java conservan su codificación y sus saltos de línea.
-- Herramientas nuevas: re-puntuación de λ (#25), validación funcional (#24), análisis de casos sin éxito (#30), ejemplos (#31) y comparación de recomendadores (#26).
+- Herramientas nuevas: re-puntuación de λ (#25), validación funcional (#24), análisis de casos sin éxito (#30), ejemplos (#31), comparación de recomendadores (#26) y repetición sobre una muestra fija (#28).
 
 ## v3-lambda-runs (propuesta)
 

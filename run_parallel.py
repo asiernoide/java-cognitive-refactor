@@ -21,21 +21,11 @@ import sys
 import uuid
 from pathlib import Path
 
-import pandas as pd
-
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from lib import (ast_analyzer, config, llm_client, progress_monitor, refactor_log,  # noqa: E402
                  run_log)
-
-
-def labelled_methods(classified_dataset: Path) -> dict[str, int]:
-    """Métodos con alguna técnica recomendada de cada proyecto (vacío si no hay dataset)."""
-    if not classified_dataset.is_file():
-        return {}
-    dataset = pd.read_csv(classified_dataset)
-    labelled = dataset[dataset.filter(regex="^refactor_").sum(axis=1) > 0]
-    return labelled["project"].value_counts().to_dict()
+from lib.dataset import DatasetError, labelled, load_classified  # noqa: E402
 
 
 def project_groups(projects_dir: Path, workers: int, selected: set[str] | None = None,
@@ -84,7 +74,7 @@ def launch_worker(cmd: list[str], env: dict[str, str]) -> subprocess.Popen:
 def check_config(cfg: config.Config, args, log: Path, selected: set[str] | None) -> None:
     """Se detiene si el log se generó con otra configuración, antes de tocar nada."""
     current = run_log.run_config(cfg, llm_client.LLMClient(cfg=cfg), args.run_id, selected,
-                                 args.limit, args.dry_run)
+                                 args.limit, args.dry_run, args.methods_file)
     conflict = run_log.resume_conflict(log, current, selected, args.fresh)
     if conflict:
         sys.exit(f"ERROR: {conflict}")
@@ -104,6 +94,8 @@ def main():
                         help="No deja cambios ni commits, ni cuenta al reanudar")
     parser.add_argument("--limit", type=int, default=None,
                         help="Máximo de métodos con técnica por worker (pruebas)")
+    parser.add_argument("--methods-file", type=Path,
+                        help="CSV con los métodos que hay que procesar (ver sample_methods.py)")
     parser.add_argument("--projects", help="Solo estos proyectos (comma-separated)")
     parser.add_argument("--resume",
                         help="Fichero con los métodos ya hechos (def: el log de la ejecución)")
@@ -113,8 +105,10 @@ def main():
     selected = set(args.projects.split(",")) if args.projects else None
 
     try:
-        ast_analyzer.check_requirements()  # antes de borrar nada con --fresh
-    except ast_analyzer.AnalyzerError as e:
+        # antes de borrar nada con --fresh
+        ast_analyzer.check_requirements()
+        dataset = load_classified(cfg.classified_dataset, selected, args.methods_file)
+    except (ast_analyzer.AnalyzerError, DatasetError) as e:
         sys.exit(f"ERROR: {e}")
 
     merged = merge_worker_logs(main_log)
@@ -126,8 +120,10 @@ def main():
     elif merged:
         print(f"[resume] fusionadas {merged} entradas de logs de worker anteriores")
 
-    weights = labelled_methods(cfg.classified_dataset)
-    groups = project_groups(cfg.projects_dir, max(1, args.workers), selected, weights)
+    weights = dataset[labelled(dataset)]["project"].value_counts().to_dict()
+    # con --methods-file, solo los proyectos que tienen algún método en la lista
+    groups = project_groups(cfg.projects_dir, max(1, args.workers),
+                            set(dataset["project"]) if args.methods_file else selected, weights)
     if not groups:
         print("No hay proyectos que procesar.")
         return
@@ -156,6 +152,8 @@ def main():
             cmd.append("--fresh")
         if args.dry_run:
             cmd.append("--dry-run")
+        if args.methods_file:
+            cmd.extend(["--methods-file", str(args.methods_file.resolve())])
         if args.limit:
             cmd.extend(["--limit", str(args.limit)])
         env = os.environ.copy()

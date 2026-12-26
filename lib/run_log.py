@@ -70,20 +70,21 @@ def _repo_commit() -> dict:
 
 
 def run_config(cfg: config.Config, client, run_id: str | None, projects: set[str] | None,
-               limit: int | None, dry_run: bool) -> dict:
+               limit: int | None, dry_run: bool, methods_file: Path | None = None) -> dict:
     """Configuración de la ejecución: lo necesario para saber cómo se generó el log."""
     batch = cfg.mode == "batch"
     return dict(
         run_id=run_id,
         cyclo_penalty=cfg.cyclo_penalty, max_cyclo_delta_pct=cfg.max_cyclo_delta_pct,
         cc_threshold=cfg.cc_threshold, seed=cfg.seed, mode=cfg.mode,
-        model=client.model, temperature=client.temperature,
+        model=client.model, base_url=client.base_url, temperature=client.temperature,
         reasoning_effort=client.reasoning_effort, max_tokens=cfg.max_tokens,
         batch_max_tokens=cfg.batch_max_tokens if batch else None,
         batch_max_methods=cfg.batch_max_methods if batch else None,
-        llm_concurrency=cfg.llm_concurrency, retries=cfg.retries, stream_fallback=cfg.stream_fallback if batch else None,
+        llm_concurrency=cfg.llm_concurrency, retries=cfg.retries,
+        stream_fallback=cfg.stream_fallback if batch else None,
         projects=sorted(projects) if projects else None,
-        limit=limit, dry_run=dry_run, **_repo_commit())
+        methods_file=methods_file.name if methods_file else None, limit=limit, dry_run=dry_run, **_repo_commit())
 
 
 def resume_conflict(path: Path, current: dict, projects: set[str] | None, fresh: bool) -> str | None:
