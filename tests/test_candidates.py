@@ -60,7 +60,7 @@ class MeasureTests(unittest.TestCase):
 class InsertTests(TempDirTestCase):
     def test_measures_the_candidate_and_leaves_the_file_alone(self):
         java = self.tmp / "A.java"
-        java.write_text("class A {\n    int m() {\n        return 1;\n    }\n}\n", encoding="utf-8")
+        java.write_bytes(b"class A {\n    int m() {\n        return 1;\n    }\n}\n")
         file = JavaFile.read(java)
         helper = "int other() { if (x) { return 1; } return 2; }"
         changed, result = candidates.insert(file, ("A", "m()"), "int m() { return other(); }", [helper])
