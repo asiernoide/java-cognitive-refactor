@@ -38,6 +38,8 @@ class DetectionPipelineTests(unittest.TestCase):
         shutil.copytree(FIXTURES / "scan_project", projects / "alpha")
         shutil.copytree(FIXTURES / "metrics_project", projects / "beta")
         (projects / "empty").mkdir()
+        broken = projects / "alpha" / "src" / "main" / "java" / "Broken.java"
+        broken.write_text("class Broken { void m( {", encoding="utf-8")
         with contextlib.ExitStack() as stack:
             for target, name, value in [
                 (detection, "PROJECTS_DIR", str(projects)), (detection, "DATA_DIR", str(cls.data)),
@@ -46,7 +48,7 @@ class DetectionPipelineTests(unittest.TestCase):
                 (classifier, "OUTPUT_DIR", cls.output),
             ]:
                 stack.enter_context(mock.patch.object(target, name, value))
-            stack.enter_context(captured_output())
+            cls.log = stack.enter_context(captured_output())
             detection.main()
             aggregate.main()
             classifier.main()
@@ -56,6 +58,13 @@ class DetectionPipelineTests(unittest.TestCase):
         self.assertEqual(csvs, ["final_methods_dataset_alpha.csv", "final_methods_dataset_beta.csv"])
         alpha = pd.read_csv(self.data / "final_methods_dataset_alpha.csv")
         self.assertEqual(list(alpha["method_name"]), ["veryComplex"])
+
+    def test_files_that_cannot_be_analyzed_are_reported(self):
+        self.assertRegex(self.log.getvalue(), r"\d+ ficheros analizados, 1 con error")
+        self.assertIn("src/main/java/Broken.java", self.log.getvalue())
+        errors = pd.read_csv(self.data / "scan_errors.csv")
+        self.assertEqual(errors[["project", "file"]].values.tolist(),
+                         [["alpha", "src/main/java/Broken.java"]])
 
     def test_only_methods_above_the_threshold_are_kept(self):
         aggregated = pd.read_csv(self.data / "aggregated_method_data.csv")

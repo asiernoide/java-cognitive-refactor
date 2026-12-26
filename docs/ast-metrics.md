@@ -13,6 +13,8 @@ Para replicar la regla `java:S3776` de SonarQube, el modo `scan` **no incluye**:
 
 De este modo, el conjunto de métodos detectados coincide con el que SonarQube reportaría como issues.
 
+La salida es un objeto JSON con tres campos: `methods` (los métodos por encima del umbral, con su `file` y las métricas de este documento), `files` (número de archivos leídos) y `errors` (`file` y `message` de los que no se han podido analizar, cuyos métodos faltan en `methods`).
+
 ---
 
 ## Identificación del método

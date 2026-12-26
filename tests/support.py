@@ -124,6 +124,11 @@ def analyze(java_file: Path, anchor) -> dict:
 
 def scan(project: Path, threshold: int = -1) -> list[dict]:
     """Métodos de un proyecto con CC > umbral (umbral -1 = todos), en una sola JVM."""
+    return scan_report(project, threshold)["methods"]
+
+
+def scan_report(project: Path, threshold: int = -1) -> dict:
+    """Salida completa del modo scan: methods, files y errors."""
     result = run_jar("scan", project, threshold)
     if result.returncode != 0:
         raise AssertionError(f"scan falló ({result.returncode}): {result.stderr}")

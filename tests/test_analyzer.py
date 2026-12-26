@@ -10,7 +10,7 @@ from unittest import mock
 
 from lib import ast_analyzer as ast
 from tests.support import (FIXTURES, JAR, TempDirTestCase, analyze, captured_output, known_bug,
-                           requires_java, run_jar, scan)
+                           requires_java, run_jar, scan, scan_report)
 
 METRICS_PROJECT = FIXTURES / "metrics_project"
 COGNITIVE_JAVA = METRICS_PROJECT / "src" / "main" / "java" / "metrics" / "CognitiveCases.java"
@@ -265,7 +265,14 @@ class ScanTests(TempDirTestCase):
         self.write_java(project / "src" / "main" / "java" / "Good.java")
         broken = project / "src" / "main" / "java" / "Broken.java"
         broken.write_text("class Broken { void m( {", encoding="utf-8")
-        self.assertEqual([m["file"] for m in scan(project)], ["src/main/java/Good.java"])
+        huge = project / "src" / "main" / "java" / "Huge.java"   # desborda la pila del parser
+        huge.write_text("class Huge { int m() { return 0" + " + 1" * 60_000 + "; } }", encoding="utf-8")
+        report = scan_report(project)
+        self.assertEqual([m["file"] for m in report["methods"]], ["src/main/java/Good.java"])
+        self.assertEqual(report["files"], 3)
+        self.assertEqual({e["file"] for e in report["errors"]},
+                         {"src/main/java/Broken.java", "src/main/java/Huge.java"})
+        self.assertTrue(all(e["message"] for e in report["errors"]))
 
     def test_missing_directory_fails(self):
         result = run_jar("scan", self.tmp / "nope")
@@ -273,7 +280,8 @@ class ScanTests(TempDirTestCase):
 
 
 class PythonWrapperTests(TempDirTestCase):
-    """lib/ast_analyzer.py: los fallos del analizador se convierten en «sin resultado»."""
+    """lib/ast_analyzer.py: los fallos del analizador se convierten en «sin resultado» o en
+    un AnalyzerError con el motivo."""
 
     def setUp(self):
         super().setUp()
@@ -297,9 +305,11 @@ class PythonWrapperTests(TempDirTestCase):
     def test_unparseable_code_gives_no_result_and_a_reason(self):
         bad = self.tmp / "Bad.java"
         bad.write_text("class Bad { void m( {", encoding="utf-8")
-        with captured_output():
+        with captured_output() as output:
             self.assertIsNone(ast.analyze_method(str(bad), 1))
-        self.assertTrue(ast.last_error)
+        self.assertIn("Parse error", output.getvalue())
+        with self.assertRaisesRegex(ast.AnalyzerError, "Parse error"):
+            ast.analyze_all_methods(str(bad))
 
     @requires_java
     def test_all_methods_follow_the_content_of_the_file(self):
@@ -313,21 +323,42 @@ class PythonWrapperTests(TempDirTestCase):
         java.write_text("class A { void m() {} void n() {} }", encoding="utf-8")
         self.assertEqual(names(), ["m", "n"])
         java.write_text("class A { void m( }", encoding="utf-8")
-        with captured_output():
-            self.assertIsNone(ast.analyze_all_methods(str(java)))
+        with self.assertRaises(ast.AnalyzerError):
+            ast.analyze_all_methods(str(java))
 
     @requires_java
     def test_scan_returns_one_row_per_complex_method(self):
-        with captured_output():
-            frame = ast.scan_project_complex_methods(str(SCAN_PROJECT), threshold=15)
-        self.assertEqual(list(frame["method_name"]), ["veryComplex"])
-        self.assertIn("file", frame.columns)
+        result = ast.scan_project_complex_methods(str(SCAN_PROJECT), threshold=15)
+        self.assertEqual(list(result.methods["method_name"]), ["veryComplex"])
+        self.assertIn("file", result.methods.columns)
+        self.assertGreater(result.files, 0)
+        self.assertEqual(result.errors, [])
 
-    @known_bug(17)
-    def test_scan_without_java_returns_no_methods(self):
-        with mock.patch.object(ast.subprocess, "run", side_effect=FileNotFoundError), \
-                captured_output():
-            self.assertTrue(ast.scan_project_complex_methods(str(self.tmp)).empty)
+    def test_missing_requirements_have_a_clear_message(self):
+        scan_empty = lambda: ast.scan_project_complex_methods(str(self.tmp))
+        with mock.patch.dict("os.environ", {"PATH": str(self.tmp)}):
+            for call in (ast.check_requirements, scan_empty):
+                with self.assertRaisesRegex(ast.AnalyzerError, "java.*PATH"):
+                    call()
+
+    @requires_java
+    def test_missing_jar_has_a_clear_message(self):
+        with mock.patch.object(ast, "JAVA_ANALYZER_JAR", str(self.tmp / "nope.jar")):
+            for call in (ast.check_requirements, lambda: ast.scan_project_complex_methods(str(self.tmp))):
+                with self.assertRaisesRegex(ast.AnalyzerError, "nope.jar.*compílalo"):
+                    call()
+
+    def test_an_analyzer_that_hangs_is_an_error(self):
+        with mock.patch.object(ast.subprocess, "run",
+                               side_effect=ast.subprocess.TimeoutExpired("java", 1)):
+            with self.assertRaisesRegex(ast.AnalyzerError, "no ha terminado"):
+                ast.scan_project_complex_methods(str(self.tmp))
+
+    def test_a_jar_without_error_report_must_be_rebuilt(self):
+        old = ast.subprocess.CompletedProcess([], 0, stdout="[]", stderr="")
+        with mock.patch.object(ast.subprocess, "run", return_value=old):
+            with self.assertRaisesRegex(ast.AnalyzerError, "vuelve a compilarlo"):
+                ast.scan_project_complex_methods(str(self.tmp))
 
 
 if __name__ == "__main__":
