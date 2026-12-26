@@ -52,7 +52,7 @@ De este modo, el conjunto de métodos detectados coincide con el que SonarQube r
 | Métrica | Tipo | Descripción |
 |---|---|---|
 | `branch_count` | int | Número total de ramas en el método: cada `if`, cada `else`, cada `case` de un `switch` (sentencia o expresión) y cada `catch`. Indica la complejidad de flujo independientemente de su profundidad. |
-| `max_if_nesting` | int | Máxima profundidad alcanzada por `if` anidados dentro de otros `if`. Un `else-if` en cadena plana no incrementa la profundidad. Valor 3 o superior suele indicar código difícil de seguir. |
+| `max_if_nesting` | int | Máxima profundidad alcanzada por `if` anidados dentro de otros `if`. Cuenta los `if` de cualquier bloque del método, también dentro de `case`, `catch`, `synchronized`, lambdas y clases anónimas. Un `else-if` en cadena plana no incrementa la profundidad. Valor 3 o superior suele indicar código difícil de seguir. |
 | `try_catch_count` | int | Número de bloques `try/catch` en el método. Cada bloque es una sección autocontenida candidata natural a **Extract Method**. Dos o más bloques `try/catch` son un indicador muy fuerte. |
 | `cyclomatic_complexity` | int | Complejidad ciclomática de McCabe: `1 + puntos de decisión`. Puntos de decisión: `if`, `while`, `do`, `for`, `foreach`, `case` (sin `default`), `catch`, ternario (`?:`) y cada operador `&&`/`\|` (cada operador cuenta 1, sin colapsar cadenas). Complementa a la CC: permite medir si un refactor reduce la complejidad cognitiva a costa de otras métricas. |
 | `method_invocations` | int | Número de llamadas a métodos dentro del método (proxy de trabajo/allocaciones). Útil para comparar antes/después de un refactor. |
@@ -64,7 +64,7 @@ De este modo, el conjunto de métodos detectados coincide con el que SonarQube r
 
 | Métrica | Tipo | Descripción |
 |---|---|---|
-| `nested_if_chains` | int | Número de cadenas de `if` anidados **directamente**, sin statements entre medias y **sin `else`** en el `if` interior. Detecta el patrón `if(a){ if(b){...` que puede simplificarse en `if(a && b){...` sin alterar la semántica. No cuenta casos con `else` ni casos con código entre los `if`. |
+| `nested_if_chains` | int | Número de cadenas de `if` anidados **directamente**, sin statements entre medias y **sin `else`** en ninguno de los dos `if`. Detecta el patrón `if(a){ if(b){...` que puede simplificarse en `if(a && b){...` sin alterar la semántica. No cuenta si el `if` interior tiene `else`, si lo tiene el exterior (con `a` cierta y `b` falsa, el código colapsado ejecutaría el `else` y el original no) ni si hay código entre los `if`. |
 | `nested_if_chains_with_else` | int | Número de cadenas de `if` anidados directamente donde el `if` interior **sí tiene `else`**. Estos no son colapsables con `&&` porque el `else` pertenece al `if` interior y cambiaría el comportamiento. Son candidatos a **Extract Method** en su lugar. |
 
 ---
