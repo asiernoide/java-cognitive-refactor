@@ -31,6 +31,21 @@ else:
 '''.replace("\\\\", "\\")
 
 
+class SplitCommandTests(unittest.TestCase):
+    def test_quotes_group_words_on_every_system(self):
+        command = '"C:/Program Files/mvn.cmd" -q "-Dname=a b" compile # no es un comentario'
+        expected = ["C:/Program Files/mvn.cmd", "-q", "-Dname=a b", "compile", "#", "no", "es", "un", "comentario"]
+        for windows in (True, False):
+            with self.subTest(windows=windows):
+                self.assertEqual(validate.split_command(command, windows), expected)
+
+    def test_a_backslash_is_part_of_a_windows_path(self):
+        self.assertEqual(validate.split_command(r'"C:\Program Files\mvn.cmd" C:\src', windows=True),
+                         [r"C:\Program Files\mvn.cmd", r"C:\src"])
+        self.assertEqual(validate.split_command(r"mi\ proyecto/mvnw compile", windows=False),
+                         ["mi proyecto/mvnw", "compile"])
+
+
 @requires_java
 @requires_git
 class ValidationTests(TempDirTestCase):
