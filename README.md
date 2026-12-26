@@ -103,7 +103,7 @@ Cada respuesta del LLM pasa por estos filtros, en este orden. El motivo de cada 
 5. **Límite de ciclomática** (`REFACTOR_MAX_CYCLO_DELTA_PCT`, desactivado con 0). Descarta los candidatos que la aumentan más de ese porcentaje **antes de puntuar**. No quedan en el log como candidatos: solo se anotan sus técnicas en un evento `filter`, o el método queda como `keep_original` si se descartan todos.
 6. **Score.** De los que quedan se elige el mejor, que solo se aplica si `S > 0`.
 
-Que el código compile o supere los tests del proyecto **no** se comprueba. `REFACTOR_RUN_TESTS` (`never`/`auto`/`always`, **experimental**) ejecuta y cronometra la suite de pruebas del proyecto antes/después del pase cuando hay build tool y tests; el resto del pipeline solo depende del parseo.
+Que el código compile o supere los tests del proyecto **no** se comprueba en el bucle, sino después, con [`validate_refactors.py`](#9-comprobar-que-los-refactors-compilan-y-pasan-los-tests). `REFACTOR_RUN_TESTS` (`never`/`auto`/`always`, **experimental**) ejecuta y cronometra la suite de pruebas del proyecto antes/después del pase cuando hay build tool y tests; el resto del pipeline solo depende del parseo.
 
 ## Uso
 
@@ -211,7 +211,15 @@ La variable de entorno tiene prioridad sobre el `.env`. Los resultados quedan en
 
 Comparar así los λ mezcla el efecto de λ con la variabilidad del LLM. Para aislar el de λ basta una ejecución y la [re-puntuación](#7-comparar-valores-de-λ-sin-llamar-al-llm).
 
-### 9. Uso directo del analizador AST
+### 9. Comprobar que los refactors compilan y pasan los tests
+
+```bash
+python validate_refactors.py --project <proyecto> [--run-id <nombre>] [--sample N] [--tests]
+```
+
+Aplica los refactors aceptados sobre el código original, en una copia aparte, y dice cuáles no compilan, cuáles rompen tests y qué métodos ejecutan los tests. Detalles y limitaciones en [docs/functional-validation.md](docs/functional-validation.md).
+
+### 10. Uso directo del analizador AST
 
 ```bash
 # Escaneo de un proyecto: métodos con cognitive_complexity > umbral (15 por defecto)
@@ -260,6 +268,7 @@ Los tests comprueban **comportamiento observable**, no la implementación, para 
 | `test_config.py` | `lib/config.py`: rutas y tipos, que el README y `.env.example` estén al día y que el pipeline funcione desde cualquier directorio |
 | `test_data_pipeline.py` | `main.py` → agregado → dataset clasificado, y el dataset de entrenamiento |
 | `test_classifier.py` | Las reglas de `docs/labeler-script.md` e invariantes (máximo dos técnicas, determinismo) |
+| `test_validate_refactors.py` | La validación funcional con un build simulado: qué refactor rompe la compilación o los tests, muestra, cobertura y detección de Maven, Gradle y Ant |
 | `test_workspace.py`, `test_tooling.py` | Copias de trabajo, reparto en paralelo, fusión de logs y panel de progreso |
 
 - **Aislamiento:** `tests/__init__.py` fija la configuración y apunta el LLM a un puerto cerrado; la suite no lee el `.env`, no hace llamadas reales y no escribe en `data/`, `projects/` ni `out/`.
@@ -289,6 +298,7 @@ java-cognitive-refactor/
 ├── metrics_classifier.py    # Clasificador determinista (reglas sobre métricas)
 ├── refactor_loop.py         # Bucle de refactorización con LLM
 ├── run_parallel.py          # Lanzador paralelo del bucle (N workers)
+├── validate_refactors.py    # Validación funcional: compilación, tests y cobertura
 ├── lib/                     # config.py · ast_analyzer.py · llm_client.py · workspace.py · progress_monitor.py
 │                            # candidates.py · refactor_log.py · scoring.py · lambda_rescoring.py
 ├── ast-analyzer/            # Analizador Java (Maven + JavaParser) → .jar
@@ -308,4 +318,5 @@ java-cognitive-refactor/
 - [docs/ast-metrics.md](docs/ast-metrics.md) — métricas estructurales que extrae el analizador por método.
 - [docs/labeler-script.md](docs/labeler-script.md) — reglas de activación y priorización del clasificador.
 - [docs/log-schema.md](docs/log-schema.md) — eventos del log del bucle, cómo contarlos y diferencias con los logs v1.
+- [docs/functional-validation.md](docs/functional-validation.md) — cómo se comprueba que los refactors compilan y conservan el comportamiento, y sus limitaciones.
 - [docs/lambda-rescoring.md](docs/lambda-rescoring.md) — comparación de λ sobre un mismo conjunto de candidatos y bases fijas.

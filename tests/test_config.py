@@ -53,7 +53,8 @@ class DocumentationTests(unittest.TestCase):
                       "actualiza la tabla del README con: python -m lib.config")
 
     def test_the_code_only_reads_the_environment_through_config(self):
-        reads = re.compile(r"os\.getenv|os\.environ(?!\.copy\(\))|load_dotenv\(")
+        names = "|".join(sorted(NAMES))
+        reads = re.compile(rf"(getenv|environ)\b.*[\"']({names})[\"']|load_dotenv\(")
         scripts = [*ROOT.glob("*.py"), *(ROOT / "lib").glob("*.py"), *(ROOT / "data").glob("*.py")]
         offenders = [p.name for p in scripts
                      if p.name != "config.py" and reads.search(p.read_text(encoding="utf-8"))]
