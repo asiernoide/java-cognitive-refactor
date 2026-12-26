@@ -18,7 +18,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from lib import config  # noqa: E402
-from lib.refactor_log import is_dry_run  # noqa: E402
+from lib.refactor_log import is_dry_run, last_run_config, read_log  # noqa: E402
 from lib.techniques import TARGETS  # noqa: E402
 
 
@@ -74,6 +74,9 @@ def main() -> None:
                         help="CSV de salida")
     args = parser.parse_args()
 
+    if (last_run_config(read_log(Path(args.log))) or {}).get("strategy") == "baseline":
+        sys.exit(f"ERROR: {args.log} es de REFACTOR_STRATEGY=baseline: sus refactors no "
+                 f"corresponden a una de las técnicas del dataset")
     status = load_chosen_technique(Path(args.log))
     print(f"Log: {args.log}")
     print(f"  {len(status)} métodos refactorizados (con técnica) en el log")

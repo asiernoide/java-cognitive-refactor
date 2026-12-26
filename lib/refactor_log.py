@@ -103,7 +103,7 @@ def forget(path: Path, projects: set[str] | None = None) -> None:
 # Parámetros que cambian el resultado: dos ejecuciones con valores distintos no se
 # pueden mezclar en un mismo log.
 RESULT_SETTINGS = {"cyclo_penalty": "λ", "max_cyclo_delta_pct": "límite de ciclomática (%)",
-                   "seed": "semilla", "mode": "modo", "model": "modelo",
+                   "seed": "semilla", "strategy": "estrategia", "mode": "modo", "model": "modelo",
                    "temperature": "temperatura", "reasoning_effort": "reasoning_effort"}
 
 
@@ -114,9 +114,11 @@ def last_run_config(entries: list[dict]) -> dict | None:
 
 
 def config_differences(previous: dict, current: dict) -> list[str]:
-    """Parámetros que cambian el resultado y no coinciden, listos para mostrar."""
+    """Parámetros que cambian el resultado y no coinciden, listos para mostrar. No cuentan
+    los que la cabecera anterior no guardaba."""
     return [f"{label}: {previous.get(key)} en el log, {current.get(key)} ahora"
-            for key, label in RESULT_SETTINGS.items() if previous.get(key) != current.get(key)]
+            for key, label in RESULT_SETTINGS.items()
+            if key in previous and previous[key] != current.get(key)]
 
 
 # ---------------------------------------------------------------------------

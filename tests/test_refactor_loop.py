@@ -105,7 +105,7 @@ HTTP_500 = object()  # marca: el LLM responde con un error de servidor
 class Call:
     kind: str                 # "batch" (lote JSON) o "single" (un método)
     method: str
-    technique: str | None     # None en las peticiones de texto (la técnica no viaja aparte)
+    technique: str | None     # None en las peticiones de texto y en las individuales del baseline
     error: str | None         # error del intento anterior que el bucle reenvía al LLM
     attempt: int              # intentos previos para este método y técnica
 
@@ -114,7 +114,8 @@ class FakeRefactorLLM:
     """Responder del servidor falso que actúa como un LLM refactorizador.
 
     `rewrite(call)` devuelve el método nuevo (str), una tupla (método, [extraídos]),
-    None (respuesta inútil) o HTTP_500. Solo se apoya en lo que cualquier versión del
+    None (respuesta inútil) o HTTP_500. En el baseline, la tupla lleva además la técnica que
+    dice haber usado. Solo se apoya en lo que cualquier versión del
     bucle tiene que enviar: el código del método o, en lotes, un JSON con `methods`.
     """
 
@@ -128,16 +129,18 @@ class FakeRefactorLLM:
         batch = batch_payload(user)
         if batch is not None:
             return self._batch(batch)
-        technique = EXTRACT if "response_format" in request else None
+        baseline = '"technique" (a short' in request["messages"][0]["content"]
+        technique = EXTRACT if "response_format" in request and not baseline else None
         out = self.rewrite(self._record("single", method_name(java_source(user)), technique,
                                         previous_error(user)))
         if out is HTTP_500:
             return Reply(status=500)
         if out is None:
             return "Lo siento, no puedo ayudarte con este método."
-        main, new = out if isinstance(out, tuple) else (out, [])
-        if technique:
-            return json.dumps({"main_method": main, "new_methods": new})
+        main, new, *declared = out if isinstance(out, tuple) else (out, [])
+        if technique or baseline:
+            return json.dumps({"main_method": main, "new_methods": new,
+                               **({"technique": declared[0]} if declared else {})})
         return main
 
     def _batch(self, batch):
@@ -145,7 +148,8 @@ class FakeRefactorLLM:
             return "Perdona, hoy no puedo responder en JSON."
         refactors = []
         for m in batch["methods"]:
-            for technique in m["techniques"]:
+            slot = "alternative" if "alternatives" in m else "technique"
+            for technique in m[slot + "s"]:
                 call = self._record("batch", method_name(m["signature"]), technique,
                                     m.get("errors", {}).get(technique))
                 out = self.rewrite(call)
@@ -153,9 +157,9 @@ class FakeRefactorLLM:
                     return Reply(status=500)
                 if out is None:
                     continue
-                main, new = out if isinstance(out, tuple) else (out, [])
-                refactors.append({"id": m["id"], "technique": technique,
-                                  "main_method": main, "new_methods": new})
+                main, new, *declared = out if isinstance(out, tuple) else (out, [])
+                refactors.append({"id": m["id"], slot: technique, "main_method": main, "new_methods": new,
+                                  **({"technique": declared[0]} if declared else {})})
         return json.dumps({"refactors": refactors})
 
     def _record(self, kind, method, technique, error):
@@ -819,6 +823,62 @@ class ConcurrencyTests(HarnessMixin, TempDirTestCase):
         rejected = [e["reason"] for e in run.events("candidate") if not e["valid"]]
         self.assertEqual(len(rejected), 1)
         self.assertRegex(rejected[0], "otro método del fichero.*ya existen.*clean")
+
+
+@requires_java
+@requires_git
+class BaselineTests(HarnessMixin, TempDirTestCase):
+    """REFACTOR_STRATEGY=baseline: el LLM decide cómo refactorizar (#27)."""
+
+    LABELS = {"trimAll": [MAP], "countNonEmpty": [EXTRACT, MAP], "lowerAll": []}
+
+    @staticmethod
+    def rewrite(call):
+        if call.method == "trimAll":
+            return stream_version("trimAll", "trim"), [], "Stream map"
+        if call.technique == "alternative_2" or (call.technique is None and call.attempt == 1):
+            return (*REAL_EXTRACT, "Extract Method, guard clauses")
+        return "nada", [], "Extract Method"
+
+    def test_same_methods_and_number_of_candidates_without_naming_techniques(self):
+        for mode in ("batch", "stream"):
+            with self.subTest(mode=mode):
+                run = self.harness(self.rewrite, self.LABELS)
+                run.run(mode=mode, REFACTOR_STRATEGY="baseline", REFACTOR_BATCH_RETRIES=0,
+                        REFACTOR_STREAM_FALLBACK=0)
+                self.assertEqual([c.method for c in run.llm.calls], ["trimAll", "countNonEmpty", "countNonEmpty"])
+                sent = json.dumps(run.server.requests[-1]["json"]["messages"]).lower()
+                for hint in ("extract method", "collapse", "stream(", "lambda", "&&", "refactor_"):
+                    self.assertNotIn(hint, sent)
+
+                self.assertEqual(run.status("lowerAll"), "no_technique")
+                [accepted] = [e for e in run.method_entries("countNonEmpty") if e.get("status") == ACCEPTED]
+                self.assertEqual((accepted["technique"], accepted["declared_technique"], accepted["recommended"]),
+                                 ("alternative_2", "Extract Method, guard clauses", [EXTRACT, MAP]))
+                self.assertEqual((accepted["base_cc"], accepted["chosen_cc"]), (6, 3))
+                self.assertIn("private int isNonEmpty", run.work_text())
+                [invalid] = [e for e in run.events("candidate") if not e["valid"]]
+                self.assertEqual((invalid["technique"], invalid["declared_technique"]),
+                                 ("alternative_1", "Extract Method"))
+                self.assertTrue(all(s.startswith("refactor: baseline CC ") for s in run.refactor_commits()))
+
+    def test_a_rejected_alternative_is_retried_with_its_error(self):
+        def rewrite(call):
+            return (stream_version("trimAll", "trim"), [], "map") if call.error else (UPPER_MORE_COMPLEX[:-1], [], "map")
+
+        for mode in ("batch", "stream"):
+            with self.subTest(mode=mode):
+                run = self.harness(rewrite, {"trimAll": [MAP]})
+                run.run(mode=mode, REFACTOR_STRATEGY="baseline")
+                self.assertEqual(run.status("trimAll"), ACCEPTED)
+                self.assertEqual(len(run.llm.calls), 2)
+                self.assertIn("no parsea", run.llm.calls[1].error)
+
+    def test_it_does_not_continue_a_log_of_the_other_strategy(self):
+        run = self.harness(self.rewrite, self.LABELS)
+        run.run(REFACTOR_STRATEGY="baseline")
+        with self.assertRaisesRegex(SystemExit, "estrategia: baseline en el log, recommended ahora"):
+            run.run()
 
 
 @requires_java

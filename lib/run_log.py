@@ -76,7 +76,7 @@ def run_config(cfg: config.Config, client, run_id: str | None, projects: set[str
     return dict(
         run_id=run_id,
         cyclo_penalty=cfg.cyclo_penalty, max_cyclo_delta_pct=cfg.max_cyclo_delta_pct,
-        cc_threshold=cfg.cc_threshold, seed=cfg.seed, mode=cfg.mode,
+        cc_threshold=cfg.cc_threshold, seed=cfg.seed, strategy=cfg.strategy, mode=cfg.mode,
         model=client.model, base_url=client.base_url, temperature=client.temperature,
         reasoning_effort=client.reasoning_effort, max_tokens=cfg.max_tokens,
         batch_max_tokens=cfg.batch_max_tokens if batch else None,

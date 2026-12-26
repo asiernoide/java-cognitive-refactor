@@ -123,6 +123,13 @@ class TrainingDatasetTests(TempDirTestCase):
                {**entry, "start_line": 20, "status": "kept", "decision": "kept(dry-run)"}]  # v1
         self.assertEqual(int(self.build(log, methods)[TARGETS].sum().sum()), 0)
 
+    def test_a_baseline_log_has_no_labels_to_learn(self):
+        log = [{"event": "run_config", "strategy": "baseline"},
+               {"event": "decision", "project": "p", "file": "A.java", "start_line": 10, "status": "kept",
+                "technique": "alternative_1"}]
+        with self.assertRaisesRegex(SystemExit, "baseline"):
+            self.build(log, {"p": [{"file": "A.java", "method_start_line": 10}]})
+
     def test_at_most_one_technique_per_method(self):
         methods = {"p": [{"file": "A.java", "method_start_line": 10}]}
         log = [{"project": "p", "file": "A.java", "start_line": 10, "status": "kept",

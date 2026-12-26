@@ -87,6 +87,10 @@ class Config:
     mode: str = _setting(
         "REFACTOR_MODE", "batch", "`batch` (varios métodos por petición) o `stream` (una petición "
         "por método y técnica)", _one_of("batch", "stream"))
+    strategy: str = _setting(
+        "REFACTOR_STRATEGY", "recommended", "`recommended` (el LLM aplica las técnicas recomendadas) o "
+        "`baseline` (elige él cómo refactorizar, con el mismo número de candidatos)",
+        _one_of("recommended", "baseline"))
     llm_concurrency: int = _setting(
         "REFACTOR_LLM_CONCURRENCY", "1", "Peticiones simultáneas al LLM dentro de un proyecto (con "
         "`run_parallel.py`, por worker)", _positive)

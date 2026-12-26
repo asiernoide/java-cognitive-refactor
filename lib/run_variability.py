@@ -24,7 +24,8 @@ SETTINGS = [k for k in refactor_log.RESULT_SETTINGS if k != "seed"] + ["base_url
 
 
 def outcomes(entries: list[dict]) -> dict:
-    """{método: {técnica aplicada o None, ΔCC, técnicas válidas, técnicas probadas}}."""
+    """Resultado de cada método que llega al LLM: técnica aplicada (o None), métricas antes y
+    después, técnicas probadas y válidas, y la decisión del log."""
     entries = refactor_log.without_dry_runs(entries)
     valid, tried = defaultdict(set), defaultdict(set)
     for e in entries:
@@ -37,13 +38,19 @@ def outcomes(entries: list[dict]) -> dict:
         if d.get("status") in ("no_technique", "no_file", "not_found"):
             continue  # no llegan al LLM: siempre coinciden y ocultarían las diferencias
         accepted = d.get("status") == refactor_log.ACCEPTED
+        final = {metric: refactor_log.chosen_metric(d, metric) if accepted else d.get(f"base_{metric}")
+                 for metric in ("cc", "cyclo")}
         result[key] = {
             "technique": d.get("technique") if accepted else None,
-            "delta_cc": int(d["base_cc"]) - int(refactor_log.chosen_metric(d, "cc")) if accepted else 0,
-            "final_cc": int(refactor_log.chosen_metric(d, "cc") if accepted else d["base_cc"])
-            if d.get("base_cc") is not None else None,
-            "valid": valid[key], "tried": tried[key]}
+            "base_cc": _number(d.get("base_cc")), "final_cc": _number(final["cc"]),
+            "base_cyclo": _number(d.get("base_cyclo")), "final_cyclo": _number(final["cyclo"]),
+            "delta_cc": int(d["base_cc"]) - int(final["cc"]) if accepted else 0,
+            "valid": valid[key], "tried": tried[key], "decision": d}
     return result
+
+
+def _number(value) -> int | None:
+    return None if value is None else int(value)
 
 
 def configuration(entries: list[dict]) -> tuple | None:
